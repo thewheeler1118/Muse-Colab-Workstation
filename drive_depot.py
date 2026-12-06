@@ -102,19 +102,138 @@ def drive_service():
 
 
 def account_matches(service, colab_auth:str)->bool:
-    """Compare accounts in memory without emitting email or tokens to logs."""
-    exe=resolve_colab_executable()
-    proc=subprocess.run([exe,'--auth='+colab_auth,'whoami'],input='',capture_output=True,
-                        text=True,timeout=65,check=False)
-    # Hidden official developer command; fail closed if unavailable.
-    if proc.returncode:raise RuntimeError('CLI whoami unavailable or not authorized: check CLI version and interactive OAuth')
-    mat=re.search(r'^Email:\s*([^\s]+@[^\s]+)\s*$',proc.stdout,re.I|re.M)
-    if not mat:raise RuntimeError('CLI whoami output lacks email; refuse account assertion')
+    """Compare accounts in memory without emitting email or tokens to logs.
+
+    The CLI email comes from cached_cli_email (v0.4.0 M040-3, REQ-03):
+    one successful `colab whoami` per process per auth, with bounded
+    exponential-backoff retries on transient subprocess failures.
+    """
+    cli_email=cached_cli_email(colab_auth)
     about=service.about().get(fields='user(emailAddress)').execute()
     drive_email=(about.get('user') or {}).get('emailAddress','').strip().casefold()
-    cli_email=mat.group(1).strip().casefold()
     if not drive_email:raise RuntimeError('Drive API did not disclose signed-in user')
     return drive_email==cli_email
+
+
+# v0.4.0 M040-3 (REQ-03): `colab whoami` process-level cache +
+# exponential-backoff retry. The DUAL run lost five whole waves to
+# whoami subprocess jitter (12抖动 total) although a manual call always
+# worked: two call sites (account_matches here, current_owner_id in
+# h3_gpu_lease_registry) each spawned a fresh subprocess per check.
+#
+# Semantics:
+# - Cache: one successful lookup per process per colab_auth value; the
+#   casefolded email is the only cached value (never a token). A second
+#   call in the same process never spawns a subprocess (observable in
+#   tests via the subprocess call count).
+# - Retry: at most 5 attempts, sleeping 2/5/10/20 s between them
+#   (exponential backoff). A timeout, a spawn failure, a non-zero exit
+#   or an email-less output with NO explicit credential evidence is a
+#   transient subprocess jitter ("whoami_transient") and is retried.
+# - Fail-fast, no retry, only on EXPLICIT credential-failure evidence
+#   in the subprocess output ("whoami_credential"): invalid_grant,
+#   invalid credentials, expired token, re-auth. A confirmed credential
+#   failure still raises immediately, exactly as before.
+# - Invalidation: the cache is per-process memory only. Any caller
+#   that refreshes credentials MUST call invalidate_cli_email_cache()
+#   first (the controller does so after a successful token refresh in
+#   preflight and after the AUTH_TRANSIENT credential probe); the next
+#   lookup then re-runs `colab whoami` once. A new process starts
+#   empty, so a VM restart never serves a stale account.
+WHOAMI_RETRY_DELAYS_SEC = (2.0, 5.0, 10.0, 20.0)
+WHOAMI_MAX_ATTEMPTS = len(WHOAMI_RETRY_DELAYS_SEC) + 1  # 5
+_WHOAMI_CREDENTIAL_MARKERS = (
+    "invalid_grant", "invalid credentials", "token expired",
+    "token has expired", "reauth",
+)
+_CLI_EMAIL_CACHE: dict[str, str] = {}
+
+
+def _classify_whoami_failure(proc=None, exc=None) -> str:
+    """'credential' only on explicit credential-failure evidence in the
+    subprocess output / exception; everything else is 'transient'
+    subprocess jitter (REQ-03: a failure is jitter unless credential
+    failure is proven)."""
+    text = ""
+    if proc is not None:
+        text = ((getattr(proc, "stdout", "") or "") + "\n"
+                + (getattr(proc, "stderr", "") or "")).lower()
+    if exc is not None:
+        text += "\n" + str(exc).lower()
+    if any(m in text for m in _WHOAMI_CREDENTIAL_MARKERS):
+        return "credential"
+    return "transient"
+
+
+def cached_cli_email(colab_auth: str = "adc", sleep_fn=None) -> str:
+    """Casefolded email from `colab whoami`, cached per process.
+
+    Retries transient failures up to WHOAMI_MAX_ATTEMPTS times
+    (2/5/10/20 s backoff; `sleep_fn` is injectable for tests).
+    Raises RuntimeError whose message names the failure kind:
+    'whoami_transient' (subprocess jitter — retry exhausted) or
+    'whoami_credential' (explicit credential failure — no retry).
+    The email itself is returned, never logged, by this helper."""
+    key = str(colab_auth or "adc")
+    if key in _CLI_EMAIL_CACHE:
+        return _CLI_EMAIL_CACHE[key]
+    sleep = sleep_fn or time.sleep
+    exe = resolve_colab_executable()
+    for attempt in range(1, WHOAMI_MAX_ATTEMPTS + 1):
+        try:
+            proc = subprocess.run(
+                [exe, '--auth=' + key, 'whoami'], input='',
+                capture_output=True, text=True, timeout=65, check=False)
+        except Exception as e:  # noqa: BLE001 - timeout/spawn failure
+            if _classify_whoami_failure(exc=e) == "credential":
+                raise RuntimeError(
+                    "CLI whoami failed (whoami_credential: explicit "
+                    f"credential failure: {e})") from e
+            if attempt < WHOAMI_MAX_ATTEMPTS:
+                sleep(WHOAMI_RETRY_DELAYS_SEC[attempt - 1])
+                continue
+            raise RuntimeError(
+                f"CLI whoami failed after {WHOAMI_MAX_ATTEMPTS} attempts "
+                f"(whoami_transient: subprocess failure, last: "
+                f"{type(e).__name__}: {e})") from e
+        if proc.returncode:
+            if _classify_whoami_failure(proc=proc) == "credential":
+                raise RuntimeError(
+                    "CLI whoami failed (whoami_credential: explicit "
+                    "credential failure: "
+                    f"{(proc.stderr or proc.stdout or '')[-200:]})")
+            if attempt < WHOAMI_MAX_ATTEMPTS:
+                sleep(WHOAMI_RETRY_DELAYS_SEC[attempt - 1])
+                continue
+            raise RuntimeError(
+                f"CLI whoami failed after {WHOAMI_MAX_ATTEMPTS} attempts "
+                f"(whoami_transient: non-zero exit {proc.returncode}; "
+                f"last stderr: {(proc.stderr or '')[-200:]})")
+        mat = re.search(r'^Email:\s*([^\s]+@[^\s]+)\s*$', proc.stdout, re.I | re.M)
+        if not mat:
+            if attempt < WHOAMI_MAX_ATTEMPTS:
+                sleep(WHOAMI_RETRY_DELAYS_SEC[attempt - 1])
+                continue
+            raise RuntimeError(
+                f"CLI whoami output lacks email after {WHOAMI_MAX_ATTEMPTS} "
+                "attempts (whoami_transient: email-less output, no "
+                "credential-failure evidence; refuse account assertion)")
+        email = mat.group(1).strip().casefold()
+        _CLI_EMAIL_CACHE[key] = email
+        return email
+    raise RuntimeError("CLI whoami failed (whoami_transient: retry loop exhausted)")
+
+
+def invalidate_cli_email_cache(colab_auth: str | None = None) -> None:
+    """Drop the cached whoami email (all auth values when None).
+
+    Call after any credential refresh: the cached account may no
+    longer describe the live credentials. The next lookup re-runs
+    `colab whoami` once."""
+    if colab_auth is None:
+        _CLI_EMAIL_CACHE.clear()
+    else:
+        _CLI_EMAIL_CACHE.pop(str(colab_auth), None)
 
 
 def list_named(service,parent:str,name:str):

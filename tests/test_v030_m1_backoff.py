@@ -208,8 +208,19 @@ class ElasticBackoffExecutionTest(unittest.TestCase):
                     sleep_fn=lambda s: sleeps.append(s),
                     jitter_fn=lambda: 1.0,
                 )
-                with self.assertRaisesRegex(RuntimeError, "GPU allocation failed"):
-                    hc.run_variant(args)
+                # v0.4.0 M040-3 (REQ-04): a 401 first goes through the
+                # credential probe; pin the probe to "confirmed
+                # invalid" so this test still covers the fail-fast
+                # path (a live probe verdict would depend on the
+                # machine's ADC). The transient-credential path is
+                # covered in tests/test_v040_m3_gates.py.
+                with mock.patch.object(
+                        hc, "_probe_credentials_after_auth_error",
+                        return_value={"verdict": "invalid",
+                                      "detail": "test: invalid_grant",
+                                      "refreshed": False}):
+                    with self.assertRaisesRegex(RuntimeError, "GPU allocation failed"):
+                        hc.run_variant(args)
                 # Only 1 attempt: no A100 fallback, no round 2 backoff
                 self.assertEqual(len(h.allocate_ids), 1)
                 self.assertNotIn(15.0, sleeps)

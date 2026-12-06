@@ -14,7 +14,18 @@
 # manifest, so only the offline step runs — that is expected, not a failure.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-python3 - <<'PY'
+# v0.4.0 M040-3: resolve the production interpreter the same way
+# run_h3_task.sh does — prefer .venv-colab-cli/bin/python (the pinned
+# production venv), then .venv/bin/python, then system python3 — so
+# the script works without a hand-assembled environment.
+if [ -x "$PWD/.venv-colab-cli/bin/python" ]; then
+  PY="$PWD/.venv-colab-cli/bin/python"
+elif [ -x "$PWD/.venv/bin/python" ]; then
+  PY="$PWD/.venv/bin/python"
+else
+  PY="python3"
+fi
+"$PY" - <<'PY'
 import json
 from pathlib import Path
 from h3_contract import validate_model_cache_manifest
@@ -24,9 +35,9 @@ print(f"OFFLINE manifest example OK: status={d['status']} files={len(d['files'])
 PY
 if [ -f model_cache/verified_manifest.json ]; then
   echo "--- live: drive_depot.py verify (read-only) ---"
-  python3 drive_depot.py verify --colab-auth adc
+  "$PY" drive_depot.py verify --colab-auth adc
   echo "--- live: drive_depot.py audit-acl (read-only) ---"
-  python3 drive_depot.py audit-acl --colab-auth adc
+  "$PY" drive_depot.py audit-acl --colab-auth adc
 else
   echo "No live model_cache/verified_manifest.json on disk; live Drive re-verification skipped (expected in a fresh checkout)."
 fi

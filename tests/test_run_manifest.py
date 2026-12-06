@@ -329,14 +329,19 @@ class MigrationTest(unittest.TestCase):
             m, applied, anomaly = rm.update_run(
                 root, RUN_ID, artifacts={"delivery_state": "TEMPORARY"})
             # The backward move is refused: the recorded state stays
-            # REMOTE_UPLOAD_VERIFIED and an anomaly is logged.
+            # REMOTE_UPLOAD_VERIFIED. v0.4.0 M040-3 (REQ-09): the
+            # refusal is logged as an observable DELIVERY_STATE_
+            # STALE_WRITE warning, NOT an ANOMALY — a stale
+            # out-of-order write is not a delivery anomaly.
             self.assertEqual(m["artifacts"]["delivery_state"],
                              "REMOTE_UPLOAD_VERIFIED")
             self.assertEqual(m["artifacts"]["drive_file_id"], "drive-file-7")
-            events = [e for e in rm.read_audit_log(root, RUN_ID)
-                      if e["event"] == "ANOMALY"]
+            events = rm.read_audit_log(root, RUN_ID)
+            stale = [e for e in events
+                     if e["event"] == "DELIVERY_STATE_STALE_WRITE"]
             self.assertTrue(any("REMOTE_UPLOAD_VERIFIED -> TEMPORARY" in
-                                e["detail"]["detail"] for e in events))
+                                e["detail"]["detail"] for e in stale))
+            self.assertFalse(any(e["event"] == "ANOMALY" for e in events))
 
     def test_delivery_state_moves_forward(self):
         with tempfile.TemporaryDirectory() as d:

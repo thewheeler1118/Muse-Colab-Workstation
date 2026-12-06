@@ -75,6 +75,17 @@ class ConfigContractTest(unittest.TestCase):
         # The user-corrected rule: exactly 30.0 per task, never cumulative.
         self.assertEqual(PROJECT_BUDGET_CU, 30.0)
 
+    def test_budget_policy_yaml_documents_defaults_only(self):
+        # v0.4.0 M040-3: the YAML keeps the 30.00/25.00 DEFAULTS. An
+        # explicitly authorised non-default budget lives on that
+        # task's ledger (h3_budget.load_or_create_budget_ledger),
+        # never in this file — the YAML must not drift to a custom
+        # value, and the code defaults must stay 30.0/25.0.
+        b = _yaml("budget_policy.yaml")
+        self.assertEqual(b["project_budget_cu"], 30.0)
+        self.assertEqual(b["per_session_budget_cu"], 25.0)
+        self.assertEqual(PER_SESSION_BUDGET_CU, 25.0)
+
     def test_model_manifest_example_validates(self):
         m = json.loads((ROOT / "config" / "model_manifest.example.json").read_text())
         validate_model_cache_manifest(m)

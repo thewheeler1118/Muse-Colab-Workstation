@@ -282,22 +282,33 @@ class OwnerTests(unittest.TestCase):
     def test_current_owner_id_parses_whoami(self):
         import subprocess
 
+        # v0.4.0 M040-3: the lookup is cached per process and retried
+        # on transient failure — clear the cache and neutralise the
+        # backoff sleeps so this test stays fast and hermetic.
+        lr.invalidate_owner_id_cache()
         fake = type("P", (), {"returncode": 0,
                              "stdout": "Email: Owner@Example.COM\n"})()
         with patch("drive_depot.resolve_colab_executable",
                    return_value="/usr/bin/colab"), \
-                patch.object(subprocess, "run", return_value=fake):
+                patch.object(subprocess, "run", return_value=fake), \
+                patch("time.sleep", lambda s: None):
             self.assertEqual(lr.current_owner_id(), OWNER)
+        lr.invalidate_owner_id_cache()
 
     def test_current_owner_id_fails_closed(self):
         import subprocess
 
+        # Same cache/sleep hygiene as above: an email-less output is
+        # retried as transient jitter, then still fails closed.
+        lr.invalidate_owner_id_cache()
         fake = type("P", (), {"returncode": 0, "stdout": "no email here\n"})()
         with patch("drive_depot.resolve_colab_executable",
                    return_value="/usr/bin/colab"), \
-                patch.object(subprocess, "run", return_value=fake):
+                patch.object(subprocess, "run", return_value=fake), \
+                patch("time.sleep", lambda s: None):
             with self.assertRaises(RuntimeError):
                 lr.current_owner_id()
+        lr.invalidate_owner_id_cache()
 
 
 class ImportTests(unittest.TestCase):

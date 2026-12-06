@@ -3,6 +3,8 @@
 # User-corrected rule (2026-11-11 09:12): EVERY user-initiated production task
 # gets its own independent 30.00 CU budget. Budgets are NEVER summed across
 # tasks and 30 CU is NEVER an "additional" top-up on a previous task.
+# v0.4.0 M040-3: this file documents the DEFAULTS only. An explicitly
+# authorised non-default budget lives on that task's ledger, never here.
 project_budget_cu: 30.0
 per_session_budget_cu: 25.0
 cleanup_reserve_cu: 0.75
