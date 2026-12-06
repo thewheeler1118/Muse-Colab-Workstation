@@ -56,19 +56,26 @@ BUDGET_MAX_SESSION_SECONDS = MAX_SESSION_SECONDS
 # resolve_allocation_rounds (1..N, or 0 / "unlimited" for continuous
 # queueing — v0.4.0 M040-1 removed the old 1..5 cap),
 # resolve_bootstrap_mode (bundled|legacy, default bundled),
-# _validate_keep_warm_ttl (0 or 60..900); scripts/run_h3_task.sh
-# validates the identical ranges and refuses anything else. The
-# adapter is stricter than the controller in two deliberate ways: it
-# rejects bools (True == 1 in Python) and it never case-folds
-# bootstrap_mode — "Bundled" is refused, not silently corrected.
-# The same strictness applies to the v0.4.0 M040-1 queue options:
-# allocation_rounds accepts only an int or the exact string
-# "unlimited", never "Unlimited" or "3".
+# _validate_keep_warm_ttl (0 or 60..3600, larger values clamped by
+# the controller — v0.4.0 M040-2 raised the cap from 900);
+# scripts/run_h3_task.sh validates the identical ranges and refuses
+# anything else. The adapter is stricter than the controller in two
+# deliberate ways: it rejects bools (True == 1 in Python) and it
+# never case-folds bootstrap_mode — "Bundled" is refused, not
+# silently corrected. The same strictness applies to the v0.4.0
+# M040-1 queue options: allocation_rounds accepts only an int or
+# the exact string "unlimited", never "Unlimited" or "3".
+# v0.4.0 M040-2: keep_warm_ttl has no adapter-side upper bound —
+# any value >= 60 passes through and the controller clamps it to
+# 3600 (or to the session's remaining lifetime); warm_claim_policy
+# is strict|attempt-anyway (default attempt-anyway).
 ALLOCATION_ROUNDS_MIN = 1
 BOOTSTRAP_MODES = ("bundled", "legacy")
 KEEP_WARM_TTL_OFF = 0
 KEEP_WARM_TTL_MIN_SEC = 60
-KEEP_WARM_TTL_MAX_SEC = 900
+KEEP_WARM_TTL_MAX_SEC = 3600
+WARM_CLAIM_POLICIES = ("strict", "attempt-anyway")
+WARM_CLAIM_POLICY_DEFAULT = "attempt-anyway"
 # v0.4.0 M040-1 queue options.
 MAX_TASK_ATTEMPTS_MIN = 1
 MAX_TASK_ATTEMPTS_MAX = 10
@@ -123,7 +130,7 @@ class Authorization:
     # default applies (3 for deliver / --auto-recover, 1 for a raw
     # run). bootstrap_mode None likewise omits the flag (controller
     # default bundled). keep_warm_ttl defaults to 0 — the warm pool
-    # is OFF unless a caller explicitly passes 60..900. A warm pool
+    # is OFF unless a caller explicitly passes >= 60. A warm pool
     # costs CU while idle, so the adapter never defaults it on and
     # always maps the value explicitly (including 0) so the OFF state
     # is visible in the wrapper args, never an omission.
@@ -133,12 +140,23 @@ class Authorization:
     # default 24 h for deliver), 0 maps explicitly as the unbounded
     # queue; queue_deadline_utc None omits the flag; wave_cooldown_sec
     # None omits the flag (controller default 600 s).
+    # v0.4.0 M040-2: keep_warm_ttl has no upper bound here — the
+    # controller clamps anything above 3600 s (or above the session's
+    # remaining lifetime) and logs requested / cap / effective.
+    # task_spec_paths (extra --task-spec files beyond the one passed
+    # to to_wrapper_args) and batch_spec (a --batch-spec file) select
+    # multi-spec batch mode; they are mutually exclusive, and
+    # batch_spec also excludes any --task-spec. warm_claim_policy
+    # selects the warm-pool claim fee gate (default attempt-anyway).
     allocation_rounds: int | str | None = None
     bootstrap_mode: str | None = None
     keep_warm_ttl: int = KEEP_WARM_TTL_OFF
     queue_timeout_hours: float | int | None = None
     queue_deadline_utc: str | None = None
     wave_cooldown_sec: int | None = None
+    task_spec_paths: tuple = ()
+    batch_spec: str | None = None
+    warm_claim_policy: str = WARM_CLAIM_POLICY_DEFAULT
 
     def __post_init__(self) -> None:
         if not isinstance(self.production_task_id, str) or not self.production_task_id.strip():
@@ -177,12 +195,13 @@ class Authorization:
         if isinstance(self.keep_warm_ttl, bool) or not isinstance(self.keep_warm_ttl, int):
             raise ValueError(
                 "keep_warm_ttl must be an integer: 0 (warm pool disabled) "
-                f"or {KEEP_WARM_TTL_MIN_SEC}..{KEEP_WARM_TTL_MAX_SEC}")
+                f"or >= {KEEP_WARM_TTL_MIN_SEC} (the controller clamps "
+                f"anything above {KEEP_WARM_TTL_MAX_SEC} seconds)")
         if not (self.keep_warm_ttl == KEEP_WARM_TTL_OFF
-                or KEEP_WARM_TTL_MIN_SEC <= self.keep_warm_ttl <= KEEP_WARM_TTL_MAX_SEC):
+                or self.keep_warm_ttl >= KEEP_WARM_TTL_MIN_SEC):
             raise ValueError(
                 "keep_warm_ttl must be 0 (warm pool disabled) or "
-                f"{KEEP_WARM_TTL_MIN_SEC}..{KEEP_WARM_TTL_MAX_SEC} seconds, "
+                f">= {KEEP_WARM_TTL_MIN_SEC} seconds, "
                 f"got {self.keep_warm_ttl!r}")
         if self.queue_timeout_hours is not None:
             if (isinstance(self.queue_timeout_hours, bool)
@@ -220,27 +239,68 @@ class Authorization:
                     "wave_cooldown_sec must be None or an integer "
                     f"{WAVE_COOLDOWN_MIN_SEC}..{WAVE_COOLDOWN_MAX_SEC}, "
                     f"got {self.wave_cooldown_sec!r}")
+        # v0.4.0 M040-2: batch selection + warm-claim policy.
+        if self.batch_spec is not None:
+            if not isinstance(self.batch_spec, str) or not self.batch_spec.strip():
+                raise ValueError(
+                    "batch_spec must be None or a non-empty path, "
+                    f"got {self.batch_spec!r}")
+            if self.task_spec_paths:
+                raise ValueError(
+                    "batch_spec and task_spec_paths are mutually exclusive: "
+                    "pass exactly one batch source")
+        if not isinstance(self.task_spec_paths, tuple):
+            raise ValueError(
+                "task_spec_paths must be a tuple of task-spec paths, "
+                f"got {self.task_spec_paths!r}")
+        for extra in self.task_spec_paths:
+            if not isinstance(extra, str) or not extra.strip():
+                raise ValueError(
+                    "task_spec_paths entries must be non-empty paths, "
+                    f"got {extra!r}")
+        if self.warm_claim_policy not in WARM_CLAIM_POLICIES:
+            raise ValueError(
+                f"warm_claim_policy must be one of {WARM_CLAIM_POLICIES}, "
+                f"got {self.warm_claim_policy!r}")
 
 
-def to_wrapper_args(auth: Authorization, task_spec_path: Path | str) -> list[str]:
+def to_wrapper_args(auth: Authorization, task_spec_path: Path | str | None = None) -> list[str]:
     """Map an explicit authorization to ``scripts/run_h3_task.sh`` args.
 
     Refuses (raises) unless ``confirm_live`` is explicitly true. The
     wrapper itself re-checks every gate; this mapping adds no new
     permission and removes none.
+
+    Batch mode (v0.4.0 M040-2): ``auth.batch_spec`` maps to a single
+    --batch-spec (and then task_spec_path must be None); otherwise
+    ``auth.task_spec_paths`` are extra --task-spec files beyond the
+    ``task_spec_path`` argument, so the wrapper emits one --task-spec
+    per spec in order.
     """
     if not auth.confirm_live:
         raise PermissionError(
             "REFUSED: live GPU run needs explicit user approval for this task "
             "(confirm_live=True); the adapter never auto-confirms"
         )
-    spec = locate_task_spec_file(task_spec_path)
+    if auth.batch_spec is not None:
+        if task_spec_path is not None or auth.task_spec_paths:
+            raise ValueError(
+                "batch_spec excludes --task-spec: pass a batch file or "
+                "task-spec files, not both")
+        spec = locate_task_spec_file(auth.batch_spec)
+        spec_flags = ["--batch-spec", str(spec)]
+    else:
+        if task_spec_path is None:
+            raise ValueError("task_spec_path is required without batch_spec")
+        spec = locate_task_spec_file(task_spec_path)
+        spec_flags = ["--task-spec", str(spec)]
+        for extra in auth.task_spec_paths:
+            spec_flags += ["--task-spec", str(locate_task_spec_file(extra))]
     args = [
         "--confirm-live",
         "--production-task-id",
         auth.production_task_id,
-        "--task-spec",
-        str(spec),
+        *spec_flags,
         "--deliver",
         "--max-task-attempts",
         str(auth.max_task_attempts),
@@ -257,11 +317,15 @@ def to_wrapper_args(auth: Authorization, task_spec_path: Path | str) -> list[str
     # v0.4.0 M040-1: the queue options map the same way. None omits
     # the flag (controller defaults: queue 24 h, cooldown 600 s);
     # queue_timeout_hours 0 maps explicitly as the unbounded queue.
+    # v0.4.0 M040-2: warm_claim_policy always maps explicitly
+    # (default attempt-anyway), so the claim gate in force is visible
+    # in the args, never an omission.
     if auth.allocation_rounds is not None:
         args += ["--allocation-rounds", str(auth.allocation_rounds)]
     if auth.bootstrap_mode is not None:
         args += ["--bootstrap-mode", auth.bootstrap_mode]
     args += ["--keep-warm-ttl", str(auth.keep_warm_ttl)]
+    args += ["--warm-claim-policy", auth.warm_claim_policy]
     if auth.queue_timeout_hours is not None:
         args += ["--queue-timeout-hours", str(auth.queue_timeout_hours)]
     if auth.queue_deadline_utc is not None:
@@ -510,6 +574,8 @@ __all__ = [
     "KEEP_WARM_TTL_MAX_SEC",
     "KEEP_WARM_TTL_MIN_SEC",
     "KEEP_WARM_TTL_OFF",
+    "WARM_CLAIM_POLICIES",
+    "WARM_CLAIM_POLICY_DEFAULT",
     "MAX_TASK_ATTEMPTS_MAX",
     "MAX_TASK_ATTEMPTS_MIN",
     "QUEUE_TIMEOUT_DEFAULT_HOURS",

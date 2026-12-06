@@ -91,6 +91,36 @@ class ScriptGateTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2, bad)
             self.assertIn("--wave-cooldown-sec must be 60..3600", r.stderr)
 
+    def test_batch_spec_and_task_spec_conflict_refuses(self):
+        # v0.4.0 M040-2: exactly one batch source.
+        for args in (
+            ["--confirm-live", "--production-task-id", "task-0071",
+             "--task-spec", "x.json", "--batch-spec", "b.json",
+             "--run-id", "r1"],
+            ["--confirm-live", "--production-task-id", "task-0071",
+             "--variant", "A", "--batch-spec", "b.json",
+             "--run-id", "r1"],
+        ):
+            r = self._run(*args)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("conflict", r.stderr)
+
+    def test_keep_warm_ttl_below_60_refuses(self):
+        # v0.4.0 M040-2: 1..59 still refuse; > 3600 clamps (tested
+        # in ScriptResolutionTest), it never refuses.
+        r = self._run("--confirm-live", "--production-task-id", "task-0071",
+                      "--task-spec", "x.json", "--run-id", "r1",
+                      "--keep-warm-ttl", "59")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("REFUSED", r.stderr)
+
+    def test_bad_warm_claim_policy_refuses(self):
+        r = self._run("--confirm-live", "--production-task-id", "task-0071",
+                      "--task-spec", "x.json", "--run-id", "r1",
+                      "--warm-claim-policy", "dynamic")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("REFUSED", r.stderr)
+
     def test_deliver_and_auto_recover_conflict_refuses(self):
         r = self._run("--confirm-live", "--production-task-id", "t-1",
                       "--task-spec", "config/task_spec.example.json",
@@ -227,6 +257,46 @@ class ScriptResolutionTest(unittest.TestCase):
                           "--allocation-rounds", rounds)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn(f"--allocation-rounds {rounds}", r.stdout)
+
+    def test_repeated_task_spec_forwards_all(self):
+        # v0.4.0 M040-2: --task-spec is repeatable; every spec is
+        # forwarded in order to the controller.
+        root = self._layout([".venv-colab-cli"])
+        r = self._run(root, "--confirm-live", "--production-task-id",
+                      "task-0071", "--task-spec", "spec1.json",
+                      "--task-spec", "spec2.json", "--deliver")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--task-spec spec1.json", r.stdout)
+        self.assertIn("--task-spec spec2.json", r.stdout)
+
+    def test_batch_spec_forwards(self):
+        # v0.4.0 M040-2: a --batch-spec file forwards as-is.
+        root = self._layout([".venv-colab-cli"])
+        r = self._run(root, "--confirm-live", "--production-task-id",
+                      "task-0071", "--batch-spec", "batch.json",
+                      "--deliver")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--batch-spec batch.json", r.stdout)
+        self.assertNotIn("--task-spec", r.stdout)
+
+    def test_keep_warm_ttl_above_3600_clamps(self):
+        # v0.4.0 M040-2 (REQ-07): > 3600 clamps to 3600 with the
+        # requested / cap / effective lines, never a refusal.
+        root = self._layout([".venv-colab-cli"])
+        r = self._run(root, *self._full_args(), "--keep-warm-ttl", "7200")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("keep-warm-ttl requested: 7200s", r.stdout)
+        self.assertIn("keep-warm-ttl cap: 3600s", r.stdout)
+        self.assertIn("keep-warm-ttl effective: 3600s", r.stdout)
+        self.assertIn("--keep-warm-ttl 3600", r.stdout)
+
+    def test_warm_claim_policy_forwards(self):
+        root = self._layout([".venv-colab-cli"])
+        for policy in ("strict", "attempt-anyway"):
+            r = self._run(root, *self._full_args(),
+                          "--warm-claim-policy", policy)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f"--warm-claim-policy {policy}", r.stdout)
 
 
 class WrapperTest(unittest.TestCase):

@@ -57,6 +57,7 @@ from h3_budget import (
     parse_usage_text,
     read_live_usage,
     reconcile_budget,
+    remaining_project_cu,
     allowed_runtime_seconds,
 )
 from h3_mount_timeline import (
@@ -195,12 +196,16 @@ def resolve_run_spec(args) -> TaskSpec:
     cached = getattr(args, "_task_spec", None)
     if isinstance(cached, TaskSpec):
         return cached
-    spec_path = getattr(args, "task_spec", None)
+    spec_paths = _task_spec_paths(args)
     variant = getattr(args, "variant", None)
-    if spec_path and variant:
+    if spec_paths and variant:
         raise ValueError("--task-spec and --variant conflict; pass exactly one")
-    if spec_path:
-        spec = load_task_spec(spec_path)
+    if len(spec_paths) > 1:
+        raise ValueError(
+            f"--task-spec given {len(spec_paths)} times; resolve the batch "
+            "with resolve_batch_specs (deliver) instead of a single spec")
+    if spec_paths:
+        spec = load_task_spec(spec_paths[0])
         task_id = getattr(args, "production_task_id", "") or PRODUCTION_TASK_ID
         if getattr(args, "production_task_id", "") and spec.task_id != task_id:
             raise ValueError(
@@ -222,6 +227,243 @@ def resolve_optional_spec(args):
     if getattr(args, "task_spec", None) or getattr(args, "variant", None):
         return resolve_run_spec(args)
     return getattr(args, "_task_spec", None)
+
+
+# ---------------------------------------------------------------------------
+# v0.4.0 M040-2: native same-session multi-spec batch execution.
+#
+# A batch is 1+ TaskSpecs run under ONE GPU session: the first
+# unfinished spec cold-starts the session (40 GB models into NVMe,
+# ComfyUI with --highvram --disable-mmap), and every later spec is
+# injected into the SAME session through the warm-stage2 dispatch
+# (_dispatch_warm_stage2) — the mechanism warm-pool reuse already
+# proves: the launcher reads a fresh task.json per job, so a second
+# job in one session needs no new GPU, no ComfyUI restart and no
+# watchdog restart. A single spec is a one-element batch, so the
+# single-task path below is the batch path with N=1.
+#
+# Batch identity: --production-task-id names the BATCH (queue state,
+# batch state and the session-level watchdog/lease records); each
+# sub-task keeps its own task_id, its own 30.00 CU ledger and its own
+# RunManifest, so no sub-task can spend another's budget.
+# ---------------------------------------------------------------------------
+
+BATCH_STATE_SCHEMA_VERSION = 1
+
+
+def _task_spec_paths(args) -> list:
+    """--task-spec paths as a list. argparse uses action="append"
+    (a list), but programmatic callers still pass a single string;
+    both spellings normalise here so resolve_run_spec and the batch
+    resolver share one source of truth."""
+    raw = getattr(args, "task_spec", None)
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw]
+    return list(raw)
+
+
+def load_batch_spec(path) -> list[TaskSpec]:
+    """Load a --batch-spec file: a JSON list whose items are either
+    task-spec file paths (strings, resolved relative to the batch
+    file's directory) or inline task-spec objects. Returns the
+    validated TaskSpecs in file order. Any malformed item, missing
+    file or invalid spec raises ValueError naming the file — at 0 CU,
+    before any allocation."""
+    path = Path(path)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(f"TaskSpec invalid: batch-spec file not found: {path}") from None
+    except (OSError, ValueError) as e:
+        raise ValueError(f"TaskSpec invalid: batch-spec file {path} is not readable JSON: {e}") from None
+    if not isinstance(raw, list):
+        raise ValueError(
+            f"TaskSpec invalid: batch-spec {path} must be a JSON list of "
+            "task-spec paths or inline task-spec objects")
+    if not raw:
+        raise ValueError(f"TaskSpec invalid: batch-spec {path} is an empty list")
+    specs: list[TaskSpec] = []
+    for i, item in enumerate(raw):
+        try:
+            if isinstance(item, str):
+                spec_path = Path(item)
+                if not spec_path.is_absolute():
+                    spec_path = path.parent / spec_path
+                specs.append(load_task_spec(spec_path))
+            elif isinstance(item, dict):
+                specs.append(TaskSpec.from_dict(item))
+            else:
+                raise ValueError(
+                    f"TaskSpec invalid: batch-spec item {i} must be a "
+                    f"task-spec path or an inline spec object, got "
+                    f"{type(item).__name__}")
+        except ValueError as e:
+            raise ValueError(f"{e} (in batch-spec {path}, item {i})") from None
+    return specs
+
+
+def resolve_batch_specs(args) -> list[TaskSpec]:
+    """Resolve the batch for this invocation: --batch-spec wins;
+    otherwise every --task-spec path (repeatable); otherwise the
+    --variant A|B fixture as a one-spec batch. Exactly one source
+    must be given. Validates: non-empty, unique task_ids (a batch
+    with two specs for the same task would share one ledger and one
+    manifest namespace — refused upfront). A previously resolved
+    batch stashed on args._batch_specs is reused."""
+    cached = getattr(args, "_batch_specs", None)
+    if isinstance(cached, list) and cached and all(isinstance(s, TaskSpec) for s in cached):
+        return cached
+    batch_path = getattr(args, "batch_spec", None)
+    paths = _task_spec_paths(args)
+    variant = getattr(args, "variant", None)
+    sources = [bool(batch_path), bool(paths), bool(variant)]
+    if sum(sources) != 1:
+        raise ValueError(
+            "--batch-spec, --task-spec or --variant is required for a batch "
+            "(pass exactly one source; repeat --task-spec for several specs)")
+    if batch_path:
+        specs = load_batch_spec(batch_path)
+    elif paths:
+        specs = [load_task_spec(p) for p in paths]
+    else:
+        task_id = getattr(args, "production_task_id", "") or PRODUCTION_TASK_ID
+        specs = [task_spec_for_variant(variant, task_id, ROOT / "assets" / "original_poster.jpg")]
+    seen: dict[str, int] = {}
+    for i, spec in enumerate(specs):
+        if spec.task_id in seen:
+            raise ValueError(
+                f"batch has duplicate task_id {spec.task_id!r} "
+                f"(specs {seen[spec.task_id]} and {i} share one ledger; "
+                "give each spec its own task_id)")
+        seen[spec.task_id] = i
+    args._batch_specs = specs
+    return specs
+
+
+def preflight_batch_specs(args, specs: list[TaskSpec], drive=None) -> list[dict]:
+    """0-CU deterministic preflight for EVERY spec in the batch, run
+    BEFORE any GPU is allocated: schema (already proven by load),
+    the static ComfyUI workflow check, and the reference-image gate
+    (local refs: SHA-256 verified here; Drive refs: existence /
+    not-trashed — their SHA-256 is verified at materialisation,
+    still pre-GPU). The FIRST failing spec raises, naming it — the
+    caller turns that into a deterministic_error verdict with zero
+    allocations. Returns one summary dict per spec, in batch order."""
+    summaries = []
+    for spec in specs:
+        try:
+            validate_comfy_workflow(args.workflow_api, spec)
+            refs = _check_task_spec_refs(spec, drive=drive)
+        except Exception as e:  # noqa: BLE001 - the spec identity matters
+            raise ValueError(
+                f"batch preflight failed for task {spec.task_id!r} "
+                f"(output {spec.output_prefix!r}): {e}") from e
+        summaries.append({"task_id": spec.task_id,
+                          "output_prefix": spec.output_prefix,
+                          "refs": refs, "workflow": "ok"})
+    return summaries
+
+
+def batch_state_path(root: Path, batch_id: str) -> Path:
+    """Durable per-batch state file (v0.4.0 M040-2): one JSON doc
+    with every sub-task's status, so a VM restart re-entering the
+    same command resumes the unfinished sub-tasks instead of
+    redoing the finished ones."""
+    from h3_task_lock import _sanitise_task_id
+
+    return (Path(root) / "model_cache"
+            / f"h3_batch_state_{_sanitise_task_id(batch_id)}.json")
+
+
+def _load_batch_state(batch_id: str) -> dict | None:
+    """Load the durable batch state for a batch id, or None. A
+    missing file means "never started"; a corrupt / unreadable file
+    also returns None (and records the fact) — a damaged state file
+    must never block re-entry (same rule as the M040-1 queue state)."""
+    path = batch_state_path(ROOT, batch_id)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001 - resume fresh, never block
+        record({"event": "batch_state_unreadable", "batch_id": batch_id,
+                "path": str(path), "error": str(e)[:200]})
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def _save_batch_state(batch_id: str, state: dict) -> None:
+    """Atomically persist the batch state (tmp file + os.replace,
+    0600 — the same durability pattern as the run manifests and the
+    M040-1 queue state)."""
+    path = batch_state_path(ROOT, batch_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".h3_batch_state_", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(state, fp, sort_keys=True, indent=2)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _new_batch_state(batch_id: str, specs: list[TaskSpec]) -> dict:
+    """Fresh batch state: every sub-task pending, in batch order."""
+    return {
+        "schema_version": BATCH_STATE_SCHEMA_VERSION,
+        "batch_id": batch_id,
+        "specs": [{"task_id": s.task_id, "output_prefix": s.output_prefix,
+                   "status": "pending", "run_id": None}
+                  for s in specs],
+        "updated_at_utc": datetime.datetime.now(
+            datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+def _batch_state_statuses(state: dict | None) -> dict[str, dict]:
+    """{task_id: spec-state} for a loaded batch state, or {}."""
+    if not isinstance(state, dict):
+        return {}
+    out = {}
+    for entry in state.get("specs") or []:
+        if isinstance(entry, dict) and entry.get("task_id"):
+            out[entry["task_id"]] = entry
+    return out
+
+
+def _update_batch_state(batch_id: str, task_id: str, status: str,
+                       run_id: str | None) -> None:
+    """Best-effort per-spec batch state update (v0.4.0 M040-2). The
+    state file is a resume aid, never a gate: a missing file is a
+    no-op and any failure is recorded, never raised."""
+    try:
+        state = _load_batch_state(batch_id)
+        if state is None:
+            return
+        for entry in state.get("specs", []):
+            if entry.get("task_id") == task_id:
+                entry["status"] = status
+                entry["run_id"] = run_id
+        state["updated_at_utc"] = datetime.datetime.now(
+            datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _save_batch_state(batch_id, state)
+    except Exception as e:  # noqa: BLE001 - resume aid, never a gate
+        try:
+            record({"event": "batch_state_update_failed", "batch_id": batch_id,
+                    "task_id": task_id, "error": str(e)[:200]})
+        except Exception:  # noqa: BLE001 - never raise from bookkeeping
+            pass
 
 
 def _spec_from_manifest(manifest: dict):
@@ -1759,6 +2001,58 @@ def _wait_watchdog_ready(proc, ready_path: Path, session: str, production_task_i
     raise RuntimeError(
         f"WATCHDOG_NOT_RUNNING: watchdog did not signal readiness for session {session} "
         f"within {timeout_sec:g}s")
+
+
+def _start_watchdog(args, session: str, run_dir: Path, variant: str,
+                    *, max_attempts: int = 2) -> object:
+    """Start the session watchdog and wait for its readiness proof
+    (v0.4.0 M040-2, REQ-06).
+
+    The first readiness failure is retried in place: the dead proc is
+    terminated, any stale readiness file is removed (a leftover proof
+    from the failed attempt must never satisfy the next attempt's
+    wait), and a fresh watchdog is started once. Only a second
+    consecutive failure raises WATCHDOG_NOT_RUNNING — the DUAL run
+    lost its warm session on the FIRST probe failure with no retry,
+    even though the session itself was healthy. Returns the running
+    Popen object; the caller owns it (terminate only after a
+    confirmed stop, per the outer finally)."""
+    ready_path = run_dir / f"watchdog_{variant}_ready.json"
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            ready_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "h3_session_watchdog.py"), "watch", "--session", session,
+             "--production-task-id", getattr(args, "production_task_id", PRODUCTION_TASK_ID),
+             "--ready-file", str(ready_path)],
+            stdout=open(run_dir / f"watchdog_{variant}.log", "a"),
+            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+        try:
+            ready = _wait_watchdog_ready(proc, ready_path, session, args.production_task_id)
+            record({"event": "watchdog_ready", "session": session, "ready_file": str(ready_path),
+                    "attempt": attempt})
+            return proc
+        except Exception as e:  # noqa: BLE001 - retry once, then raise
+            last_exc = e
+            record({"event": "watchdog_ready_failed", "session": session,
+                    "attempt": attempt, "error": str(e)[:300]})
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except Exception:  # noqa: BLE001 - already failing; do not mask it
+                pass
+            if attempt < max_attempts:
+                record({"event": "watchdog_ready_retry", "session": session,
+                        "attempt": attempt, "error": str(e)[:300],
+                        "detail": "first readiness probe failed; "
+                                  "relaunching the watchdog in place"})
+                continue
+            raise
+    raise RuntimeError(f"WATCHDOG_NOT_RUNNING: watchdog failed to start: {last_exc}") from last_exc
 
 
 def _manifest_update(run_id: str, **kwargs) -> None:
@@ -3992,21 +4286,97 @@ SESSION_STOP_WAIT_ATTEMPTS = 3
 SESSION_STOP_WAIT_INTERVAL_SEC = 10
 
 # v0.3.0 M4: warm-pool TTL bounds (seconds). 0 disables the pool;
-# a live TTL is 60..900 s. The session's 14400 s lifetime cap and the
-# 25.0 CU per-session budget always bound the actual expiry.
+# a live TTL is 60..3600 s (v0.4.0 M040-2, REQ-07: raised from 900 —
+# the DUAL task book asked for 1800 s and the old 900 s cap made the
+# controller refuse at startup). A value above the cap is CLAMPED
+# down to the cap, never a startup error (see clamp_keep_warm_ttl).
+# The session's 14400 s lifetime cap and the 25.0 CU per-session
+# budget always bound the actual expiry.
 WARM_TTL_MIN_SEC = 60
-WARM_TTL_MAX_SEC = 900
+WARM_TTL_MAX_SEC = 3600
+
+# v0.4.0 M040-2 (REQ-08): minimum viable wall time for a WARM
+# attempt. A warm session already holds the 40 GB models in NVMe and
+# a live ComfyUI, so it needs no cold-start restore: 1200 s (20 min,
+# ~one inference) instead of the cold MIN_ATTEMPT_WALL_SEC (2400 s).
+WARM_MIN_ATTEMPT_WALL_SEC = 1200
+
+# v0.4.0 M040-2 (REQ-08): warm-claim fee-gate policy.
+# "attempt-anyway" (default, the user's DUAL instruction): the claim
+# gate is computed from the CLAIMING task's own ledger + the live
+# account balance + the session's remaining physical lifetime — the
+# previous task's session spend never deducts from the new task's
+# single-inference 25.00 CU limit, even past ~14.9 CU on A100.
+# "strict": the old v0.3.0 M4 arithmetic gate (prior session spend +
+# estimated new-task CU + 0.75 CU reserve <= 25.00 CU/session).
+WARM_CLAIM_POLICIES = ("strict", "attempt-anyway")
+WARM_CLAIM_POLICY_DEFAULT = "attempt-anyway"
 
 
-def _validate_keep_warm_ttl(value) -> int:
-    """Validate --keep-warm-ttl: 0 (pool disabled) or 60..900 seconds."""
+def resolve_warm_claim_policy(args) -> str:
+    """Validate --warm-claim-policy: 'strict' or 'attempt-anyway'
+    (default). Any other value is a startup error, never a silent
+    fallback — the policy decides whether a prior task's spend can
+    block a claim, so an unknown policy must not guess."""
+    policy = getattr(args, "warm_claim_policy", None) or WARM_CLAIM_POLICY_DEFAULT
+    if policy not in WARM_CLAIM_POLICIES:
+        raise ValueError(
+            f"--warm-claim-policy must be one of {WARM_CLAIM_POLICIES}, got {policy!r}")
+    return policy
+
+
+def clamp_keep_warm_ttl(value, session_remaining_sec=None) -> dict:
+    """Clamp --keep-warm-ttl to its compliant maximum (v0.4.0 M040-2,
+    REQ-07). Pure: returns {"requested", "cap", "effective",
+    "clamped"} and never logs — callers that own the decision log it
+    with log_keep_warm_ttl_decision.
+
+    Rules: 0 disables the pool; 60..3600 is used as given; above 3600
+    clamps to 3600; when session_remaining_sec is given the cap is
+    also min(3600, remaining lifetime) — a pool that outlives its
+    session is meaningless, so a remaining lifetime under 60 s
+    clamps the effective TTL to 0 (pool disabled). Non-integers,
+    negatives and 1..59 s still raise: those are malformed input, not
+    an over-large request, and must fail at startup, not guess."""
     try:
         ttl = int(0 if value is None else value)
     except (TypeError, ValueError):
         raise ValueError(f"--keep-warm-ttl must be an integer (0 or {WARM_TTL_MIN_SEC}..{WARM_TTL_MAX_SEC}), got {value!r}") from None
-    if ttl == 0 or WARM_TTL_MIN_SEC <= ttl <= WARM_TTL_MAX_SEC:
-        return ttl
-    raise ValueError(f"--keep-warm-ttl must be 0 or {WARM_TTL_MIN_SEC}..{WARM_TTL_MAX_SEC}, got {ttl}")
+    if ttl < 0 or (0 < ttl < WARM_TTL_MIN_SEC):
+        raise ValueError(f"--keep-warm-ttl must be 0 or {WARM_TTL_MIN_SEC}..{WARM_TTL_MAX_SEC}, got {ttl}")
+    cap = WARM_TTL_MAX_SEC
+    if session_remaining_sec is not None:
+        cap = min(cap, max(0, int(session_remaining_sec)))
+    if cap < WARM_TTL_MIN_SEC:
+        effective = 0
+    else:
+        effective = min(ttl, cap)
+    return {"requested": ttl, "cap": cap, "effective": effective,
+            "clamped": effective != ttl}
+
+
+def log_keep_warm_ttl_decision(decision: dict) -> None:
+    """Emit the REQ-07 three-line TTL decision (requested / cap /
+    effective) to stdout and to the audit log. Called only when a
+    clamp actually happened, so a compliant value stays silent."""
+    print(f"keep-warm-ttl requested: {decision['requested']}s")
+    print(f"keep-warm-ttl cap: {decision['cap']}s")
+    print(f"keep-warm-ttl effective: {decision['effective']}s")
+    record({"event": "keep_warm_ttl_clamped",
+            "requested_sec": decision["requested"],
+            "cap_sec": decision["cap"],
+            "effective_sec": decision["effective"]})
+
+
+def _validate_keep_warm_ttl(value) -> int:
+    """Validate --keep-warm-ttl: 0 (pool disabled) or 60..3600 seconds.
+
+    Values above the cap are clamped to the cap (v0.4.0 M040-2,
+    REQ-07) instead of raising — a task book that asks for 1800 s or
+    7200 s must never crash at startup. Use clamp_keep_warm_ttl when
+    the three-line decision (requested / cap / effective) must be
+    logged; this wrapper returns only the effective value."""
+    return clamp_keep_warm_ttl(value)["effective"]
 
 # Substrings that mark an error as deterministic — retrying it would
 # only burn CU: account/permission problems, reference/model SHA-256
@@ -4789,6 +5159,406 @@ def _resume_one(task_id: str, run_id: str):
         return None, e
 
 
+# v0.4.0 M040-2: batch deliver driver (see the batch section above
+# resolve_batch_specs). One queue for the whole batch; each sub-task
+# keeps its own ledger, manifest and GPU-attempt cap.
+_BATCH_PENDING_STATUSES = ("pending", "session_exhausted")
+_BATCH_DONE_STATUSES = ("completed", "skipped")
+
+
+def _is_batch_args(args) -> bool:
+    """True when this invocation is a multi-spec batch: --batch-spec
+    given, --task-spec repeated, or _batch_specs pre-set (tests /
+    the driver itself). A single --task-spec stays single-task."""
+    return (bool(getattr(args, "batch_spec", None))
+            or len(_task_spec_paths(args)) > 1
+            or bool(getattr(args, "_batch_specs", None)))
+
+
+def _promote_batch_completed(batch_id: str, specs: list[TaskSpec]) -> list[str]:
+    """Promote DRIVE_VERIFIED batch specs to TASK_COMPLETED after an
+    attempt that ended without the post-finally tail (a crash, a
+    mid-batch failure, a deterministic raise): the video is archived
+    and the local MP4 is durable, only the TASK_COMPLETED stamp is
+    missing — and its gate needs the session confirmed STOPPED, which
+    is checked here per spec. Returns the promoted task_ids.
+    Best-effort; never raises."""
+    from h3_session_watchdog import SessionState
+
+    promoted: list[str] = []
+    try:
+        state = _load_batch_state(batch_id)
+        statuses = _batch_state_statuses(state)
+        for spec in specs:
+            entry = statuses.get(spec.task_id) or {}
+            if entry.get("status") != "completed":
+                continue
+            run_id = entry.get("run_id")
+            if not run_id:
+                continue
+            try:
+                from h3_run_manifest import load_run_manifest
+
+                manifest = load_run_manifest(ROOT, run_id) or {}
+            except Exception:  # noqa: BLE001 - promotion is best-effort
+                continue
+            if manifest.get("task_state") != "DRIVE_VERIFIED":
+                continue
+            session_id = manifest.get("session_id")
+            if not session_id:
+                continue
+            if _wait_for_session_stopped(session_id) is not SessionState.STOPPED:
+                continue
+            try:
+                _manifest_update(run_id, task_state="TASK_COMPLETED",
+                                 session_state="STOPPED")
+                promoted.append(spec.task_id)
+            except Exception:  # noqa: BLE001 - promotion is best-effort
+                continue
+    except Exception:  # noqa: BLE001 - promotion is best-effort
+        pass
+    return promoted
+
+
+def _deliver_batch(args, specs: list[TaskSpec], max_attempts: int,
+                   queue_deadline: str | None, queue_timeout,
+                   wave_cooldown: int) -> dict:
+    """Batch deliver driver (v0.4.0 M040-2).
+
+    0-CU first: the whole batch is preflighted (schema / workflow /
+    refs) and every already-delivered sub-task is verified and
+    skipped before any GPU exists. Then the batch queues ONCE (the
+    M040-1 queue parameters are the batch's, not per spec's) and each
+    attempt runs _run_variant_inner over the still-pending specs on
+    ONE session; a session that runs out of lifetime rolls the rest
+    to a fresh GPU on the next attempt. Each spec has its own
+    30.00 CU ledger and its own GPU-attempt cap, so no spec can spend
+    another's budget or attempts. A VM restart re-entering the same
+    command resumes from the durable batch state (completed / skipped
+    specs are never re-run)."""
+    from h3_run_manifest import load_run_manifest
+
+    batch_id = getattr(args, "production_task_id", "") or ""
+    steps: list[dict] = []
+    wave = 1
+    started_this_call = 0
+    initial_run_id_used = False
+    last_wave_failure = "unknown"
+    wave_started_at = datetime.datetime.now(datetime.timezone.utc)
+    wave_started_mono = time.monotonic()
+
+    def _total_gpu_attempts() -> int:
+        total = 0
+        for s in specs:
+            try:
+                total += gpu_execution_attempts(s.task_id)
+            except Exception:  # noqa: BLE001 - verdict metrics, not a gate
+                pass
+        return total
+
+    def _batch_verdict(delivered: bool, outcome: str, reason: str = "") -> dict:
+        try:
+            state = _load_batch_state(batch_id) or {}
+            results = []
+            for entry in state.get("specs", []) or []:
+                results.append({"task_id": entry.get("task_id"),
+                                "output_prefix": entry.get("output_prefix"),
+                                "status": entry.get("status"),
+                                "run_id": entry.get("run_id")})
+        except Exception:  # noqa: BLE001 - verdict must not fail on metrics
+            results = []
+        verdict = _deliver_result(
+            delivered, outcome, batch_id,
+            results[-1].get("run_id") if results else None,
+            None,
+            _total_gpu_attempts(), max_attempts, steps, reason)
+        verdict["batch_id"] = batch_id
+        verdict["batch_results"] = results
+        verdict["batch_task_ids"] = [s.task_id for s in specs]
+        return verdict
+
+    def _persist_batch_queue(status: str) -> None:
+        try:
+            _save_queue_state(batch_id, {
+                "schema_version": QUEUE_STATE_SCHEMA_VERSION,
+                "production_task_id": batch_id,
+                "queue_deadline_utc": queue_deadline,
+                "queue_timeout_hours": queue_timeout,
+                "wave": wave,
+                "allocation_attempts_0cu": None,
+                "gpu_execution_attempts": _total_gpu_attempts(),
+                "invocation_attempts": started_this_call,
+                "invocation_attempts_this_call": started_this_call,
+                "status": status,
+                "updated_at_utc": datetime.datetime.now(
+                    datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            })
+        except Exception:  # noqa: BLE001 - state is a resume aid, not a gate
+            pass
+
+    # 0-CU batch preflight: ANY deterministic error refuses the whole
+    # batch before any allocation.
+    try:
+        preflight_batch_specs(args, specs)
+    except Exception as e:  # noqa: BLE001 - a bad spec is deterministic
+        return _batch_verdict(False, "deterministic_error",
+                              f"batch preflight failed: {e}")
+    steps.append({"step": "batch_preflight",
+                  "specs": [s.task_id for s in specs]})
+    state = _load_batch_state(batch_id)
+    if state is None:
+        state = _new_batch_state(batch_id, specs)
+        try:
+            _save_batch_state(batch_id, state)
+        except Exception:  # noqa: BLE001 - resume aid, never a gate
+            pass
+    statuses = _batch_state_statuses(state)
+    # Archive-only recovery for specs whose video is durable locally
+    # but whose Drive archive never landed (0 GPU / 0 CU).
+    for spec in specs:
+        entry = statuses.get(spec.task_id) or {}
+        if entry.get("status") == "awaiting_archive" and entry.get("run_id"):
+            run_id = entry["run_id"]
+            _result, _error = _resume_one(spec.task_id, run_id)
+            after = (load_run_manifest(ROOT, run_id) or {}).get("task_state")
+            steps.append({"step": "archive_recovery", "task_id": spec.task_id,
+                          "run_id": run_id, "detail": f"state {after}"})
+            if after == "TASK_COMPLETED":
+                entry["status"] = "completed"
+                try:
+                    _save_batch_state(batch_id, state)
+                except Exception:  # noqa: BLE001 - resume aid, never a gate
+                    pass
+    # Skip check: a TASK_COMPLETED sub-task whose delivery still
+    # verifies (the deliver step-1 rule, per spec) is never re-run.
+    # "lost" means the delivery is gone — the spec is re-run; an
+    # unverifiable delivery (e.g. a transient Drive error) fails
+    # that spec without burning a GPU on it or blocking its siblings.
+    restore_local = bool(getattr(args, "restore_local", False))
+    for spec in specs:
+        entry = statuses.get(spec.task_id) or {}
+        if entry.get("status") in _BATCH_DONE_STATUSES:
+            continue
+        if entry.get("status") in ("failed", "awaiting_archive"):
+            continue
+        completed = [m for m in _task_runs(ROOT, spec.task_id)
+                     if m.get("task_state") == "TASK_COMPLETED"]
+        for manifest in sorted(completed,
+                               key=lambda m: m.get("created_at_utc", ""),
+                               reverse=True):
+            status, payload = _call_with_transient_retry(
+                lambda m=manifest: _verify_completed_delivery(
+                    m, restore_local=restore_local),
+                max_attempts=5, delays=(5, 10, 20, 30))
+            if status == "verified":
+                entry["status"] = "skipped"
+                steps.append({"step": "batch_spec_skipped", "task_id": spec.task_id,
+                              "run_id": manifest.get("run_id")})
+                try:
+                    _save_batch_state(batch_id, state)
+                except Exception:  # noqa: BLE001 - resume aid, never a gate
+                    pass
+                break
+            if status == "lost":
+                break  # delivery is gone: re-run this spec
+            entry["status"] = "failed"
+            entry["reason"] = str(payload)[:300]
+            steps.append({"step": "batch_spec_failed", "task_id": spec.task_id,
+                          "run_id": manifest.get("run_id"),
+                          "detail": f"delivery_unverifiable: {str(payload)[:200]}"})
+            try:
+                _save_batch_state(batch_id, state)
+            except Exception:  # noqa: BLE001 - resume aid, never a gate
+                pass
+            break
+    # A crashed attempt may have left archived specs at
+    # DRIVE_VERIFIED; promote them now that no session is running.
+    _promote_batch_completed(batch_id, specs)
+    steps.append({"step": "queue_started",
+                  "queue_deadline_utc": queue_deadline, "wave": wave,
+                  "detail": "batch queueing for a GPU until "
+                            f"{queue_deadline or 'no time limit (budget-bound)'}; "
+                            f"wave cooldown {wave_cooldown}s ±15%"})
+    _persist_batch_queue("queueing")
+    _record_queue_deadlines_in_ledger(batch_id, queue_deadline_utc=queue_deadline)
+    record({"event": "batch_queue_started", "batch_id": batch_id,
+            "queue_deadline_utc": queue_deadline, "wave": wave,
+            "specs": [s.task_id for s in specs]})
+    guard = 0
+    while True:
+        guard += 1
+        if guard > QUEUE_GUARD_ITERATIONS:
+            return _batch_verdict(False, "loop_guard",
+                                  "batch deliver loop exceeded its iteration guard; refusing to continue")
+        state = _load_batch_state(batch_id) or _new_batch_state(batch_id, specs)
+        statuses = _batch_state_statuses(state)
+        pending = [s for s in specs
+                   if (statuses.get(s.task_id) or {}).get("status", "pending")
+                   in _BATCH_PENDING_STATUSES]
+        done = [s for s in specs
+                if (statuses.get(s.task_id) or {}).get("status")
+                in _BATCH_DONE_STATUSES]
+        failed = [s for s in specs
+                  if (statuses.get(s.task_id) or {}).get("status") == "failed"]
+        awaiting = [s for s in specs
+                    if (statuses.get(s.task_id) or {}).get("status") == "awaiting_archive"]
+        if len(done) == len(specs):
+            _persist_batch_queue("delivered")
+            return _batch_verdict(True, "batch_completed",
+                                  f"batch {batch_id}: all {len(specs)} specs delivered")
+        if not pending:
+            if awaiting and not failed:
+                return _batch_verdict(False, "batch_archive_pending",
+                                      "batch specs awaiting archive: "
+                                      + ", ".join(s.task_id for s in awaiting))
+            return _batch_verdict(False, "batch_partial",
+                                  "batch specs failed: "
+                                  + ", ".join(s.task_id for s in failed)
+                                  + (("; awaiting archive: "
+                                      + ", ".join(s.task_id for s in awaiting))
+                                     if awaiting else ""))
+        if queue_deadline is not None:
+            queue_dt = datetime.datetime.strptime(
+                queue_deadline, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+            if datetime.datetime.now(datetime.timezone.utc) >= queue_dt:
+                _persist_batch_queue("queue_timeout")
+                return _batch_verdict(False, "queue_timeout",
+                                      f"queue deadline {queue_deadline} reached with "
+                                      f"{len(done)}/{len(specs)} specs delivered")
+        spec = pending[0]
+        # Per-sub-task GPU-attempt cap (each spec has its own budget
+        # and its own cap — one spec's failures never consume
+        # another's attempts).
+        try:
+            used = _attempts_used(spec.task_id)
+        except Exception:  # noqa: BLE001 - the cap cannot be certified
+            return _batch_verdict(False, "live_unreadable",
+                                  f"cannot certify attempt count for task {spec.task_id}")
+        if used >= max_attempts:
+            entry = statuses.get(spec.task_id) or {}
+            entry["status"] = "failed"
+            entry["reason"] = f"attempts_exhausted: {used}/{max_attempts} GPU attempts"
+            steps.append({"step": "batch_spec_failed", "task_id": spec.task_id,
+                          "detail": entry["reason"]})
+            try:
+                _save_batch_state(batch_id, state)
+            except Exception:  # noqa: BLE001 - resume aid, never a gate
+                pass
+            continue
+        # Budget gate for this spec (the deliver step-4 gate, per
+        # spec ledger): a spec whose own budget cannot cover a
+        # minimal attempt fails without consuming a GPU.
+        try:
+            live = _call_with_transient_retry(inspect, max_attempts=5, delays=(5, 10, 20, 30))
+        except Exception as e:  # noqa: BLE001 - live data is the gate input
+            return _batch_verdict(False, "live_unreadable",
+                                  f"live usage/sessions unreadable; cannot bound a new attempt: {e}")
+        if live.get("cu_balance") is None:
+            return _batch_verdict(False, "live_unreadable",
+                                  "live CU balance unreadable; cannot bound a new attempt")
+        rate = live.get("rate")
+        if rate is None or float(rate or 0) <= 0:
+            rate = float(getattr(args, "max_rate_cu_h", 14.0))
+        ledger = _read_task_ledger(spec.task_id)
+        if ledger is None:
+            ledger = _provisional_ledger(live["cu_balance"])
+        try:
+            wall = allowed_runtime_seconds(rate, live["cu_balance"], ledger)
+        except Exception as e:  # noqa: BLE001 - BLOCKED / insufficient CU
+            entry = statuses.get(spec.task_id) or {}
+            entry["status"] = "failed"
+            entry["reason"] = f"budget_insufficient: {str(e)[:200]}"
+            steps.append({"step": "batch_spec_failed", "task_id": spec.task_id,
+                          "detail": entry["reason"]})
+            try:
+                _save_batch_state(batch_id, state)
+            except Exception:  # noqa: BLE001 - resume aid, never a gate
+                pass
+            continue
+        if wall < MIN_ATTEMPT_WALL_SEC:
+            entry = statuses.get(spec.task_id) or {}
+            entry["status"] = "failed"
+            entry["reason"] = (f"budget_insufficient: remaining budget grants only "
+                               f"{wall}s of wall time; a minimal attempt needs "
+                               f"{MIN_ATTEMPT_WALL_SEC}s")
+            steps.append({"step": "batch_spec_failed", "task_id": spec.task_id,
+                          "detail": entry["reason"]})
+            try:
+                _save_batch_state(batch_id, state)
+            except Exception:  # noqa: BLE001 - resume aid, never a gate
+                pass
+            continue
+        # One attempt: the still-pending specs, in batch order, on
+        # one session. Run ids are fixed here so a restart re-entering
+        # the same command reuses the same ids instead of minting new
+        # ones (the attempt itself persists per-spec outcomes).
+        run_ids: dict[str, str] = {}
+        for s in pending:
+            if (s is spec and getattr(args, "run_id", "")
+                    and not initial_run_id_used):
+                run_ids[s.task_id] = args.run_id
+                initial_run_id_used = True
+            else:
+                run_ids[s.task_id] = _fresh_run_id()
+        attempt_args = _deliver_attempt_args(
+            args, run_ids[spec.task_id], queue_deadline_utc=queue_deadline,
+            queue_timeout_hours=queue_timeout)
+        attempt_args._batch_specs = pending
+        attempt_args._batch_run_ids = run_ids
+        steps.append({"step": "batch_attempt", "run_id": run_ids[spec.task_id],
+                      "specs": [s.task_id for s in pending],
+                      "detail": f"attempt {started_this_call + 1} in this call "
+                                f"(prior GPU attempts for {spec.task_id}: "
+                                f"{used}/{max_attempts}), wall {wall}s at {rate} CU/h"})
+        started_this_call += 1
+        try:
+            result = _run_variant_inner(attempt_args)
+        except Exception as e:  # noqa: BLE001 - deterministic vs transient split
+            _promote_batch_completed(batch_id, specs)
+            if _is_deterministic_error(e):
+                return _batch_verdict(False, "deterministic_error",
+                                      f"deterministic failure, refusing to retry: {e}")
+            last_wave_failure = classify_allocation_error(str(e))
+            steps.append({"step": "batch_attempt_failed_transient",
+                          "run_id": run_ids[spec.task_id],
+                          "detail": f"{type(e).__name__}: {str(e)[:300]}"})
+            cooldown = compute_wave_cooldown(
+                wave_cooldown, jitter_fn=getattr(args, "jitter_fn", None))
+            steps.append({"step": "queue_wave_cooldown", "wave": wave,
+                          "detail": f"wave {wave} ended ({last_wave_failure}); "
+                                    f"cooling down {cooldown}s before wave {wave + 1}"})
+            record({"event": "batch_queue_wave_cooldown",
+                    "batch_id": batch_id, "wave": wave,
+                    "cooldown_sec": cooldown,
+                    "queue_deadline_utc": queue_deadline})
+            try:
+                _append_queue_metric(batch_id, {
+                    "wave": wave,
+                    "started_at_utc": wave_started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "ended_at_utc": datetime.datetime.now(
+                        datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "duration_sec": round(time.monotonic() - wave_started_mono, 3),
+                    "allocation_attempts_0cu": None,
+                    "gpu_execution_attempts": _total_gpu_attempts(),
+                    "invocation_attempts": started_this_call,
+                    "gpu_model": None,
+                    "result": last_wave_failure,
+                })
+            except Exception:  # noqa: BLE001 - metrics, not a gate
+                pass
+            wave += 1
+            wave_started_at = datetime.datetime.now(datetime.timezone.utc)
+            wave_started_mono = time.monotonic()
+            _persist_batch_queue("queueing")
+            _queue_sleep(args, cooldown)
+            continue
+        steps.append({"step": "batch_attempt_succeeded",
+                      "run_id": run_ids[spec.task_id],
+                      "results": (result or {}).get("results")})
+        _promote_batch_completed(batch_id, specs)
+        continue
+
+
 @_with_task_lock
 def deliver_task(args) -> dict:
     """Task-level supervised delivery (TASK-008). See the section header
@@ -4841,6 +5611,19 @@ def deliver_task(args) -> dict:
         if queue_deadline is None:
             queue_deadline = resolve_queue_deadline(
                 args, default_hours=DEFAULT_QUEUE_TIMEOUT_HOURS)
+    # v0.4.0 M040-2: batch mode — several specs under one GPU session.
+    # The batch driver owns the queue loop (one queue for the whole
+    # batch, M040-1 parameters reused); the single-task loop below is
+    # untouched.
+    if _is_batch_args(args):
+        try:
+            batch_specs = resolve_batch_specs(args)
+        except Exception as e:  # noqa: BLE001 - a bad spec is deterministic
+            return _deliver_result(False, "deterministic_error", task_id, None, None,
+                                   0, max_attempts, [],
+                                   f"cannot resolve the batch TaskSpecs: {e}")
+        return _deliver_batch(args, batch_specs, max_attempts, queue_deadline,
+                              queue_timeout, wave_cooldown)
     steps: list[dict] = []
     guard = 0
     # Attempts started by THIS deliver call. The persistent count
@@ -5211,16 +5994,33 @@ def _try_claim_warm_session(
     Enforces all 5 gates:
     (a) comfy_ref and model_manifest_sha256 match
     (b) query_session_state(sid) == ACTIVE
-    (c) elapsed_lifetime + MIN_ATTEMPT_WALL_SEC <= MAX_SESSION_SECONDS (14400s)
-    (d) session_budget_spent_cu + est_new_task_cu + CLEANUP_RESERVE_CU (0.75) <= PER_SESSION_BUDGET_CU (25.0)
+    (c) elapsed_lifetime + WARM_MIN_ATTEMPT_WALL_SEC (1200 s, v0.4.0
+        M040-2 — a warm session needs no cold-start restore) <=
+        MAX_SESSION_SECONDS (14400s)
+    (d) fee gate, by --warm-claim-policy (v0.4.0 M040-2, REQ-08):
+        "strict" is the old v0.3.0 M4 arithmetic gate
+        (session_budget_spent_cu + est_new_task_cu +
+        CLEANUP_RESERVE_CU (0.75) <= PER_SESSION_BUDGET_CU (25.0));
+        "attempt-anyway" (default) drops the prior task's spend
+        from the new task's limit and gates on the CLAIMING task's
+        own ledger remainder + the live account headroom instead, so
+        a prior A100 run past ~14.9 CU never blocks the claim.
+        Every candidate decision is written as a durable
+        warm_claim_decision audit event (spent / estimated / reserve
+        / decision / source).
     (e) remote h3_warm_health_probe.py prints MUSE_WARM_HEALTH_OK
+
+    On a successful claim the managed-session record is atomically
+    rebound to this task/run/deadline FIRST (rebind_session_task,
+    REQ-06): without it the new watchdog refuses to start (task
+    mismatch) and the handover dies exactly as in the DUAL run.
 
     Any failure returns None (never raises): the caller falls back to
     the cold allocation path, or fails closed when a session is still
     active and unclaimed.
     """
     from h3_gpu_lease_registry import current_owner_id
-    from h3_session_watchdog import SessionState, query_session_state, update_session_deadline
+    from h3_session_watchdog import SessionState, query_session_state, rebind_session_task, update_session_deadline
 
     registry = _lease_registry()
     if not hasattr(registry, "find_warm_leases"):
@@ -5238,6 +6038,36 @@ def _try_claim_warm_session(
 
     manifest_sha = _file_sha256(Path(args.cache_manifest)) if Path(args.cache_manifest).is_file() else None
     now = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        claim_policy = resolve_warm_claim_policy(args)
+    except ValueError:
+        return None
+
+    def _audit_decision(lease_sid, decision, source, spent_cu, est_cu,
+                        detail=""):
+        """Durable warm-claim decision event (REQ-08): spent CU,
+        estimated CU, reserve CU, decision (allowed / denied) and its
+        source. Best-effort — an audit failure never blocks a claim."""
+        payload = {
+            "session": lease_sid,
+            "run_id": args.run_id,
+            "production_task_id": args.production_task_id,
+            "policy": claim_policy,
+            "decision": decision,
+            "decision_source": source,
+            "session_spent_cu": round(float(spent_cu or 0.0), 4),
+            "estimated_new_task_cu": round(float(est_cu or 0.0), 4),
+            "cleanup_reserve_cu": CLEANUP_RESERVE_CU,
+            "per_session_budget_cu": PER_SESSION_BUDGET_CU,
+            "detail": detail,
+        }
+        try:
+            from h3_run_manifest import record_audit_event
+
+            record_audit_event(ROOT, args.run_id, "warm_claim_decision", payload)
+        except Exception:  # noqa: BLE001 - audit is evidence, not a gate
+            pass
+        record({"event": "warm_claim_decision", **payload})
 
     for lease in candidates:
         sid = lease.get("session_id")
@@ -5248,7 +6078,7 @@ def _try_claim_warm_session(
             continue
         if manifest_sha and lease.get("model_manifest_sha256") != manifest_sha:
             continue
-        # Gate (c): elapsed_lifetime + MIN_ATTEMPT_WALL_SEC <= MAX_SESSION_SECONDS
+        # Gate (c): elapsed_lifetime + WARM_MIN_ATTEMPT_WALL_SEC <= MAX_SESSION_SECONDS
         created_raw = lease.get("created_at_utc") or lease.get("started_at_utc")
         elapsed_sec = 0.0
         if created_raw:
@@ -5259,16 +6089,56 @@ def _try_claim_warm_session(
                 elapsed_sec = max(0.0, (now - created_dt).total_seconds())
             except ValueError:
                 continue
-        if elapsed_sec + MIN_ATTEMPT_WALL_SEC > MAX_SESSION_SECONDS:
+        if elapsed_sec + WARM_MIN_ATTEMPT_WALL_SEC > MAX_SESSION_SECONDS:
+            _audit_decision(sid, "denied", "session_lifetime",
+                            float(lease.get("session_budget_spent_cu") or 0.0), 0.0,
+                            f"elapsed {elapsed_sec:.0f}s + {WARM_MIN_ATTEMPT_WALL_SEC}s "
+                            f"exceeds {MAX_SESSION_SECONDS}s session lifetime")
             continue
-        # Gate (d): session_budget_spent_cu + est_new_task_cu + CLEANUP_RESERVE_CU <= 25.0 CU
+        # Gate (d): the fee gate, by policy (REQ-08).
         rate = float(lease.get("rate_cu_h") or pre.get("rate") or getattr(args, "max_rate_cu_h", 14.0))
         if rate <= 0:
             rate = float(getattr(args, "max_rate_cu_h", 14.0))
         spent_cu = float(lease.get("session_budget_spent_cu") or 0.0)
-        est_new_task_cu = round(MIN_ATTEMPT_WALL_SEC / 3600.0 * rate, 4)
-        if spent_cu + est_new_task_cu + CLEANUP_RESERVE_CU > PER_SESSION_BUDGET_CU:
-            continue
+        est_new_task_cu = round(WARM_MIN_ATTEMPT_WALL_SEC / 3600.0 * rate, 4)
+        if claim_policy == "strict":
+            if spent_cu + est_new_task_cu + CLEANUP_RESERVE_CU > PER_SESSION_BUDGET_CU:
+                _audit_decision(sid, "denied", "strict_session_budget",
+                                spent_cu, est_new_task_cu,
+                                f"{spent_cu} + {est_new_task_cu} + {CLEANUP_RESERVE_CU} "
+                                f"> {PER_SESSION_BUDGET_CU} CU/session")
+                continue
+        else:
+            # attempt-anyway: the prior task's spend never deducts
+            # from THIS task's single-inference limit. Gate on this
+            # task's own ledger remainder and the live account
+            # headroom instead (both must cover est + reserve).
+            try:
+                own_remaining = remaining_project_cu(ledger)
+                live_headroom = float(pre.get("cu_balance") or 0.0) - effective_hard_stop_cu(ledger)
+            except Exception:  # noqa: BLE001 - uncomputable gate fails closed
+                _audit_decision(sid, "denied", "b_own_ledger_uncomputable",
+                                spent_cu, est_new_task_cu,
+                                "claiming task ledger / live headroom unreadable")
+                continue
+            need_cu = est_new_task_cu + CLEANUP_RESERVE_CU
+            if own_remaining < need_cu or live_headroom < need_cu:
+                _audit_decision(sid, "denied", "b_own_ledger",
+                                spent_cu, est_new_task_cu,
+                                f"need {need_cu} CU; own ledger remainder "
+                                f"{own_remaining:.2f} CU, live headroom "
+                                f"{live_headroom:.2f} CU")
+                continue
+            if spent_cu + est_new_task_cu + CLEANUP_RESERVE_CU > PER_SESSION_BUDGET_CU:
+                # The old gate would have refused this claim; the
+                # attempt-anyway policy overrides it, on the record.
+                _audit_decision(sid, "allowed", "attempt-anyway_override",
+                                spent_cu, est_new_task_cu,
+                                f"prior session spend {spent_cu} CU would "
+                                f"trip the old 25.00 CU/session gate; "
+                                f"overridden per REQ-08 (own ledger "
+                                f"remainder {own_remaining:.2f} CU, live "
+                                f"headroom {live_headroom:.2f} CU)")
         # Gate (b): live session state == ACTIVE
         try:
             state = _call_with_transient_retry(
@@ -5287,17 +6157,25 @@ def _try_claim_warm_session(
             continue
         if "MUSE_WARM_HEALTH_OK" not in (probe or {}).get("stdout", ""):
             continue
-        # Compute remaining allowed wall time for this session
+        # Compute remaining allowed wall time for this session from
+        # the CLAIMING task's own budget: its fresh 25 CU session
+        # allowance (session_spent_cu=0 — the prior task's spend is
+        # not deducted from B, REQ-08), bounded by B's ledger
+        # remainder, the live headroom, and the session's remaining
+        # physical lifetime.
         try:
             budget_sec = allowed_runtime_seconds(
                 rate, pre["cu_balance"], ledger,
-                session_spent_cu=spent_cu, unbilled_cu=0.0,
+                session_spent_cu=0.0, unbilled_cu=0.0,
             )
         except Exception:  # noqa: BLE001
             continue
         remaining_lifetime = max(0, int(MAX_SESSION_SECONDS - elapsed_sec))
         budget_sec = min(budget_sec, remaining_lifetime, getattr(args, "max_wall_sec", MAX_SESSION_SECONDS))
         if budget_sec < 300:
+            _audit_decision(sid, "denied", "budget_sec_floor",
+                            spent_cu, est_new_task_cu,
+                            f"allowed wall time {budget_sec}s < 300s floor")
             continue
         new_deadline = (now + datetime.timedelta(seconds=budget_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
         claimed = registry.claim_warm_lease(
@@ -5308,10 +6186,42 @@ def _try_claim_warm_session(
         )
         if claimed is None:
             continue
+        # REQ-06: atomically rebind the managed-session record to
+        # THIS task/run/deadline BEFORE the new watchdog starts —
+        # otherwise watch() sees the old task id, refuses (exit 1),
+        # and the handover dies as in the DUAL run. A missing record
+        # is logged, not fatal here: the watchdog-readiness gate
+        # below still fails closed (and the M040-1 WARM_HANDOVER_
+        # FAILED marker keeps the run uncounted) if no watchdog can
+        # ever bind to the session.
+        try:
+            rebound = rebind_session_task(sid, args.production_task_id,
+                                          args.run_id, new_deadline)
+        except Exception as e:  # noqa: BLE001 - gate below decides
+            rebound = None
+            record({"event": "warm_rebind_failed", "session": sid,
+                    "run_id": args.run_id,
+                    "production_task_id": args.production_task_id,
+                    "error": str(e)[:300]})
+        if rebound is None:
+            record({"event": "warm_rebind_missing", "session": sid,
+                    "run_id": args.run_id,
+                    "production_task_id": args.production_task_id,
+                    "detail": "no active managed record to rebind; "
+                              "watchdog readiness gate will decide"})
+        else:
+            record({"event": "warm_session_rebound", "session": sid,
+                    "run_id": args.run_id,
+                    "production_task_id": args.production_task_id,
+                    "deadline_utc": new_deadline})
         try:
             update_session_deadline(sid, new_deadline)
         except Exception:  # noqa: BLE001
             pass
+        _audit_decision(sid, "allowed",
+                        "attempt-anyway" if claim_policy != "strict" else "strict",
+                        spent_cu, est_new_task_cu,
+                        f"claimed with budget_sec={budget_sec}")
         record({
             "event": "warm_session_claimed",
             "session": sid,
@@ -5461,13 +6371,119 @@ def _dispatch_warm_stage2(
     }
 
 
+def _authorise_spec_run(args, spec: TaskSpec, run_id: str) -> dict:
+    """Per-spec 0-CU authorisation for one batch member (v0.4.0 M040-2).
+
+    Duplicate run_id refusal, the static workflow check, the spec's
+    OWN 30.00 CU ledger (its own ledger file under its own task_id —
+    never the batch id's, never another spec's), the durable run
+    manifest (production_task_id = the SPEC's task_id, so attempt
+    counting and the skip check are per sub-task), and reference
+    materialisation (local SHA-256 verified here). Everything here
+    runs BEFORE any GPU exists. Returns {"args": spec_args (a copy of
+    the caller's args with run_id / production_task_id / _task_spec
+    rebound to this spec), "ledger", "ledger_path",
+    "ref_image_1", "ref_image_2"}.
+
+    The shared gates (validate_local, Drive account/READY, the
+    environment contract) run once in _run_variant_inner and are NOT
+    repeated here. LEDGER_PATH is rebound to the spec's ledger only
+    for the initialize_project_budget call and restored afterwards
+    (the module binds it per task everywhere else, same pattern).
+    """
+    global LEDGER_PATH
+    from h3_run_manifest import load_run_manifest, manifest_exists
+
+    if manifest_exists(ROOT, run_id):
+        try:
+            _state = load_run_manifest(ROOT, run_id).get("task_state")
+        except Exception:  # noqa: BLE001 - the refusal names the state when known
+            _state = "unknown"
+        raise RuntimeError(
+            f"run_id {run_id} already exists (state {_state}); refusing to start a second run "
+            f"with the same run id — a duplicate run would allocate a second paid GPU and re-run "
+            f"inference. Use a new run id, or 'status'/'resume' to inspect or recover the existing run.")
+    validate_comfy_workflow(args.workflow_api, spec)
+    spec_ledger_path = ledger_path_for_task(ROOT, spec.task_id)
+    prev_ledger_path = LEDGER_PATH
+    try:
+        LEDGER_PATH = spec_ledger_path
+        ledger = initialize_project_budget(
+            run_id,
+            prior_unbilled_reserve_cu=getattr(
+                args, "prior_unbilled_reserve_cu", PRIOR_TASK_UNBILLED_RESERVE_CU),
+            authorize_new_task=getattr(args, "authorize_new_task", False),
+            deadline_utc=parse_task_deadline(getattr(args, "task_deadline_utc", "")))
+    finally:
+        LEDGER_PATH = prev_ledger_path
+    spec_args = argparse.Namespace(**vars(args))
+    spec_args.production_task_id = spec.task_id
+    spec_args.run_id = run_id
+    spec_args._task_spec = spec
+    _manifest_create(spec_args, ledger, spec)
+    ref_dir = RUNS / run_id
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    refs = _materialize_ref_images(spec, ref_dir)
+    spec_args._ref_image_1_path = refs["ref_image_1"]
+    spec_args._ref_image_2_path = refs["ref_image_2"]
+    record({"event": "ref_images_materialised", "run_id": run_id,
+            "ref_image_1": str(refs["ref_image_1"]),
+            "ref_image_2": str(refs["ref_image_2"])})
+    return {"args": spec_args, "ledger": ledger, "ledger_path": spec_ledger_path,
+            "ref_image_1": refs["ref_image_1"], "ref_image_2": refs["ref_image_2"]}
+
+
 def _run_variant_inner(args) -> dict:
     global _EXEC_LOG_DIR, LEDGER_PATH, PRODUCTION_TASK_ID
+    # v0.4.0 M040-2: a batch is 1+ TaskSpecs under ONE GPU session.
+    # _batch_specs (set by the deliver batch driver) or several
+    # --task-spec paths select batch mode; otherwise this is the
+    # historical single-spec run and the spec resolves exactly as
+    # before. In batch mode --production-task-id names the BATCH
+    # (queue/batch state, the session-level watchdog and lease);
+    # each spec keeps its own task_id / ledger / RunManifest.
+    batch_specs = getattr(args, "_batch_specs", None)
+    if not batch_specs and getattr(args, "batch_spec", None):
+        batch_specs = resolve_batch_specs(args)
+    if not batch_specs and len(_task_spec_paths(args)) > 1:
+        batch_specs = resolve_batch_specs(args)
+    batch_mode = bool(batch_specs)
+    if batch_mode:
+        specs = list(batch_specs)
+        spec = specs[0]
+    else:
+        specs = None
+        spec = resolve_run_spec(args)
+    variant = spec.output_prefix
+    # Batch run ids, one per spec, fixed BEFORE any allocation: the
+    # first spec takes the caller's --run-id when one was given (the
+    # single-deliver initial_run_id rule); the rest are fresh.
+    batch_run_ids: dict[str, str] = {}
+    batch_state: dict | None = None
+    if batch_mode:
+        given_ids = dict(getattr(args, "_batch_run_ids", None) or {})
+        for _i, _s in enumerate(specs):
+            if _s.task_id in given_ids:
+                batch_run_ids[_s.task_id] = given_ids[_s.task_id]
+            elif _i == 0 and getattr(args, "run_id", ""):
+                batch_run_ids[_s.task_id] = args.run_id
+            else:
+                batch_run_ids[_s.task_id] = _fresh_run_id()
+        args._batch_run_ids = batch_run_ids
+        args.run_id = batch_run_ids[spec.task_id]
+        batch_state = _load_batch_state(args.production_task_id)
+        if batch_state is None:
+            # First attempt for this batch: lay the state down now so
+            # every per-spec outcome below has somewhere durable to
+            # land (a VM restart mid-batch resumes from this file).
+            batch_state = _new_batch_state(args.production_task_id, specs)
+            try:
+                _save_batch_state(args.production_task_id, batch_state)
+            except Exception:  # noqa: BLE001 - resume aid, never a gate
+                pass
     # TASK-007: one run is one TaskSpec. --task-spec loads it; --variant
     # A|B maps through the fixture adapter. The naming token for every
     # output file is spec.output_prefix (the old "variant" label).
-    spec = resolve_run_spec(args)
-    variant = spec.output_prefix
     # TASK-002 §5.2: the production task must be named explicitly. The
     # historical default h3-ab-20261111 is never reused silently: a new
     # RUN_ID without --production-task-id used to bind to the old task's
@@ -5510,17 +6526,19 @@ def _run_variant_inner(args) -> dict:
     # fresh run_id — by design, since run_ids are cheap timestamps.)
     from h3_run_manifest import load_run_manifest, manifest_exists
 
-    if manifest_exists(ROOT, args.run_id):
-        try:
-            _state = load_run_manifest(ROOT, args.run_id).get("task_state")
-        except Exception:
-            _state = "unknown"
-        raise RuntimeError(
-            f"run_id {args.run_id} already exists (state {_state}); refusing to start a second run "
-            f"with the same run id — a duplicate run would allocate a second paid GPU and re-run "
-            f"inference. Use a new run id, or 'status'/'resume' to inspect or recover the existing run.")
+    if not batch_mode:
+        if manifest_exists(ROOT, args.run_id):
+            try:
+                _state = load_run_manifest(ROOT, args.run_id).get("task_state")
+            except Exception:
+                _state = "unknown"
+            raise RuntimeError(
+                f"run_id {args.run_id} already exists (state {_state}); refusing to start a second run "
+                f"with the same run id — a duplicate run would allocate a second paid GPU and re-run "
+                f"inference. Use a new run id, or 'status'/'resume' to inspect or recover the existing run.")
     validate_local(args.workflow_api, args.cache_manifest, spec)
-    validate_comfy_workflow(args.workflow_api, spec)
+    if not batch_mode:
+        validate_comfy_workflow(args.workflow_api, spec)
     # Live Drive READY + same account, before any paid GPU.
     from drive_depot import drive_service, account_matches, verify_ready
 
@@ -5529,26 +6547,43 @@ def _run_variant_inner(args) -> dict:
     if not same_account:
         raise RuntimeError("ACCOUNT_MISMATCH")
     verify_ready(drive, same_account, Path(args.cache_manifest))
-    ledger = initialize_project_budget(args.run_id,
-                                       prior_unbilled_reserve_cu=getattr(args, "prior_unbilled_reserve_cu",
-                                                                         PRIOR_TASK_UNBILLED_RESERVE_CU),
-                                       authorize_new_task=getattr(args, "authorize_new_task", False),
-                                       deadline_utc=parse_task_deadline(
-                                           getattr(args, "task_deadline_utc", "")))
-    # Durable run manifest (TASK-005 §4.1): the task is authorised here,
-    # so the persistent record starts now and survives a controller restart.
-    _manifest_create(args, ledger, spec)
-    # TASK-007: materialise the spec's reference images BEFORE any GPU
-    # exists — a missing file or a SHA-256 mismatch refuses here, at
-    # 0 CU, never after allocation. The bootstrap uploads these files.
-    _ref_dir = RUNS / args.run_id
-    _ref_dir.mkdir(parents=True, exist_ok=True)
-    _refs = _materialize_ref_images(spec, _ref_dir)
-    args._ref_image_1_path = _refs["ref_image_1"]
-    args._ref_image_2_path = _refs["ref_image_2"]
-    record({"event": "ref_images_materialised", "run_id": args.run_id,
-            "ref_image_1": str(_refs["ref_image_1"]),
-            "ref_image_2": str(_refs["ref_image_2"])})
+    if batch_mode:
+        # v0.4.0 M040-2: authorise EVERY spec before any GPU — its
+        # own ledger, manifest and verified refs — so a deterministic
+        # error in ANY spec refuses here, at 0 CU, never after the
+        # session is already billing for the first spec.
+        spec_ctx = {}
+        for _s in specs:
+            spec_ctx[_s.task_id] = _authorise_spec_run(
+                args, _s, batch_run_ids[_s.task_id])
+        ledger = spec_ctx[spec.task_id]["ledger"]
+        args._ref_image_1_path = spec_ctx[spec.task_id]["ref_image_1"]
+        args._ref_image_2_path = spec_ctx[spec.task_id]["ref_image_2"]
+        # _run_bootstrap reads args._task_spec for the cold-started
+        # spec (single-spec callers get it from resolve_run_spec);
+        # the batch prologue is the only place that can set it.
+        args._task_spec = spec
+    else:
+        ledger = initialize_project_budget(args.run_id,
+                                           prior_unbilled_reserve_cu=getattr(args, "prior_unbilled_reserve_cu",
+                                                                             PRIOR_TASK_UNBILLED_RESERVE_CU),
+                                           authorize_new_task=getattr(args, "authorize_new_task", False),
+                                           deadline_utc=parse_task_deadline(
+                                               getattr(args, "task_deadline_utc", "")))
+        # Durable run manifest (TASK-005 §4.1): the task is authorised here,
+        # so the persistent record starts now and survives a controller restart.
+        _manifest_create(args, ledger, spec)
+        # TASK-007: materialise the spec's reference images BEFORE any GPU
+        # exists — a missing file or a SHA-256 mismatch refuses here, at
+        # 0 CU, never after allocation. The bootstrap uploads these files.
+        _ref_dir = RUNS / args.run_id
+        _ref_dir.mkdir(parents=True, exist_ok=True)
+        _refs = _materialize_ref_images(spec, _ref_dir)
+        args._ref_image_1_path = _refs["ref_image_1"]
+        args._ref_image_2_path = _refs["ref_image_2"]
+        record({"event": "ref_images_materialised", "run_id": args.run_id,
+                "ref_image_1": str(_refs["ref_image_1"]),
+                "ref_image_2": str(_refs["ref_image_2"])})
     # Environment contract (TASK-005 §6, Issue #29): the pinned CLI
     # (0.7.5 + both production patches), ffmpeg/ffprobe and the allowed
     # Python versions must match the checked-in manifest BEFORE any live
@@ -5656,6 +6691,10 @@ def _run_variant_inner(args) -> dict:
     gpu_info = None
     chosen_key = None
     attempts = []
+    # v0.4.0 M040-2: per-spec outcomes for a batch attempt (single-spec
+    # runs leave this empty and use production_result as before).
+    batch_results: list[dict] = []
+    batch_deterministic_error: Exception | None = None
     warm_pooled = False
     warm_expires_at_utc = None
     session_started_at_utc = None
@@ -6017,15 +7056,11 @@ def _run_variant_inner(args) -> dict:
         ready_path = run_dir / f"watchdog_{variant}_ready.json"
         watchdog_proc = None
         try:
-            watchdog_proc = subprocess.Popen(
-                [sys.executable, str(ROOT / "h3_session_watchdog.py"), "watch", "--session", session,
-                 "--production-task-id", getattr(args, "production_task_id", PRODUCTION_TASK_ID),
-                 "--ready-file", str(ready_path)],
-                stdout=open(run_dir / f"watchdog_{variant}.log", "a"),
-                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
-            )
-            _wait_watchdog_ready(watchdog_proc, ready_path, session, args.production_task_id)
-            record({"event": "watchdog_ready", "session": session, "ready_file": str(ready_path)})
+            # v0.4.0 M040-2 (REQ-06): _start_watchdog retries the
+            # readiness probe once in place before giving up — the
+            # DUAL run lost a healthy warm session on the first probe
+            # failure with no retry.
+            watchdog_proc = _start_watchdog(args, session, run_dir, variant)
         except Exception as e:  # noqa: BLE001
             record({"event": "watchdog_start_failed", "session": session, "error": str(e)[:300]})
             if warm_claim is not None:
@@ -6108,92 +7143,247 @@ def _run_variant_inner(args) -> dict:
                 # in the NVMe store. Dispatch the light Stage-2 bundle.
                 boot = _dispatch_warm_stage2(args, session, spec, run_dir, budget_sec,
                                              live_rate_observed, start)
-            renewal_state = boot["renewal_state"]
-            # Recoverable control plane (TASK-005 §4.2): short-start the
-            # detached worker, then poll its durable state file. The old
-            # single long blocking exec is gone: a controller restart no
-            # longer loses the worker's progress, and `resume` can pick
-            # the run back up from the manifest + state file.
-            launch = launch_worker(session, bundled=bool(boot.get("bundled")))
-            record({"event": "worker_launched", "variant": variant, "session": session, "launch": launch})
-            # TASK-006 P1-B: record the launch durably. Resume uses it
-            # to tell "worker launched but unobservable" (refuse, never
-            # double-launch) from "worker never launched" (resume the
-            # bootstrap).
-            _manifest_update(args.run_id, bootstrap={
-                "steps": {"launch_worker": {"state": "done", "at_utc": _utc_now_iso()}}})
-            try:
-                worker_state = wait_for_worker(
-                    session, args.run_id, variant,
-                    deadline_monotonic=start + budget_sec,
-                    poll_interval_sec=getattr(args, "poll_interval_sec", 60),
-                    on_state=_make_worker_state_handler(
-                        args.run_id, session, run_dir, renewal_state))
-                done_info = check_job_done_info(worker_state.get("output"), variant, spec)
-            except Exception:
-                # Pull the server log before the session stops: it holds
-                # the /prompt rejection detail the worker output may lack.
-                download_remote_comfyui_log(session, run_dir)
-                raise
-            record({"event": "worker_done", "variant": variant, "session": session, "done": done_info})
-            _manifest_update(args.run_id, task_state="INFERENCE_COMPLETED",
-                             last_verified_stage="INFERENCE_COMPLETED",
-                             artifacts={"delivery_state": "TEMPORARY"})
-            # TASK-006 P1-A: record AFTER the TEMPORARY update, so a
-            # worker upload is not clobbered back to TEMPORARY by it.
-            # The tail re-verifies the recorded Drive id server-side
-            # against the local MP4 before marking DRIVE_VERIFIED, so
-            # a worker upload never skips the controller's independent
-            # verification. Absent evidence means the controller-side
-            # fallback delivers instead.
-            _record_remote_upload(args.run_id, worker_state)
-            record({"event": "delivery_state", "variant": variant, "run_id": args.run_id, "state": "INFERENCE_COMPLETED"})
-            # Independent remote verification of the real MP4 BEFORE any
-            # download: the file must exist and ffprobe must read the
-            # spec's total frames at the spec fps and output size. Only
-            # then is the download allowed; the local ffprobe validation
-            # after download is a second, independent check before any
-            # success report.
-            output_check = exec_script(session, ROOT / "h3_output_check.py", timeout=180,
-                                       env={"H3_VARIANT": variant,
-                                            "H3_EXPECTED_FRAMES": str(spec.total_frames),
-                                            "H3_EXPECTED_FPS": str(spec.fps),
-                                            "H3_OUTPUT_WIDTH": str(spec.output_width),
-                                            "H3_OUTPUT_HEIGHT": str(spec.output_height)})
-            checked = check_remote_output(output_check, variant, spec)
-            record({"event": "remote_output_checked", "variant": variant, "session": session, "checked": checked})
-            record({"event": "delivery_state", "variant": variant, "run_id": args.run_id, "state": "REMOTE_MP4_VALIDATED"})
-            # Download the submitted workflow the worker validated, for audit.
-            try:
-                run_cli(["download", "-s", session, REMOTE + "/workflow_submitted.json", str(run_dir / f"workflow_{variant}_submitted_remote.json")], timeout=120)
-            except Exception:
-                pass
-            info = download_and_validate_variant(session, variant, args.run_id, spec)
-            _manifest_update(args.run_id, task_state="VIDEO_VALIDATED",
-                             last_verified_stage="VIDEO_VALIDATED",
-                             artifacts={"local_sha256": info["sha256"],
-                                        "local_frames": info["frame_count"],
-                                        "delivery_state": "COMPLETE_LOCAL"})
-            # The local MP4 is now on Muse-controlled persistent storage:
-            # the artifact is durable before the GPU stop (TASK-005 §5).
-            _manifest_update(args.run_id, task_state="ARTIFACT_DURABLE")
-            record({"event": "version_downloaded", "variant": variant, "session": session, "sha256": info["sha256"], "frames": info["frame_count"]})
-            record({"event": "delivery_state", "variant": variant, "run_id": args.run_id,
-                    "state": "LOCAL_MP4_DOWNLOADED"})
-            record({"event": "delivery_state", "variant": variant, "run_id": args.run_id,
-                    "state": "LOCAL_MP4_VALIDATED"})
-            live = _inspect_live(args.run_id)
-            ledger = reconcile_budget(ledger, live["cu_balance"], LEDGER_PATH)
-            # No return here: the GPU must be stopped (outer finally) BEFORE
-            # any Drive upload. The result is stored and delivered after the
-            # stop is verified; see the tail of this function.
-            production_result = {
-                "variant": variant, "run_id": args.run_id, "session": session, "gpu": gpu_info,
-                "attempts": attempts, "video": info, "ledger": {k: v for k, v in ledger.items() if not k.startswith("_")},
-                "live_balance_cu": live["cu_balance"], "live_rate_cu_h": live["rate"],
-                "delivery": {"state": "LOCAL_MP4_VALIDATED", "variant": variant, "run_id": args.run_id,
-                             "local_video_validated": True},
-            }
+            if batch_mode:
+                # v0.4.0 M040-2: same-session multi-spec execution.
+                # Spec 0 already cold-started (or warm-claimed) this
+                # session; every later spec is injected through the
+                # warm stage-2 dispatch — same session, same ComfyUI,
+                # same watchdog, no re-bootstrap. Each spec archives
+                # inline (local -> Drive, no GPU work) before the
+                # next one starts, so a later failure never loses an
+                # earlier spec's delivery. A spec that fails
+                # transiently stays pending (retryable on a later
+                # attempt); a deterministic failure stops the loop
+                # and is raised after it, so the driver stops the
+                # batch instead of burning another GPU on it.
+                _session_spent_cu = float(session_spent_prior_cu or 0.0)
+                for _idx, _spec_i in enumerate(specs):
+                    _run_id_i = batch_run_ids[_spec_i.task_id]
+                    _ctx_i = spec_ctx[_spec_i.task_id]
+                    _spec_args_i = _ctx_i["args"]
+                    _ledger_i = _ctx_i["ledger"]
+                    _ledger_path_i = _ctx_i["ledger_path"]
+                    _run_dir_i = RUNS / _run_id_i
+                    _run_dir_i.mkdir(parents=True, exist_ok=True)
+                    # The outer finally's terminal manifest update
+                    # and the warm-pool arm tail read args.run_id /
+                    # variant: advance them to the spec now executing.
+                    args.run_id = _run_id_i
+                    variant = _spec_i.output_prefix
+                    # Every spec's manifest must name the shared
+                    # session (v0.4.0 M040-2): the allocation loop
+                    # above pre-registered only spec 0's run_id, and
+                    # resume / _promote_batch_completed find a spec's
+                    # session through its own manifest. Best-effort
+                    # (the session is already live for the batch), so
+                    # a failed write is recorded, never fatal.
+                    _manifest_update(_run_id_i, session_id=session,
+                                     session_state="ACTIVE")
+                    if _idx == 0:
+                        _boot_i = boot
+                        _budget_i = budget_sec
+                        _deadline_base = start
+                        _rate_i = float(live_rate_observed or 0.0) or float(
+                            getattr(args, "max_rate_cu_h", 14.0))
+                    else:
+                        # Remaining physical lifetime decides whether
+                        # this spec fits on THIS session at all.
+                        _now_dt = datetime.datetime.now(datetime.timezone.utc)
+                        _st_dt = _now_dt
+                        if session_started_at_utc:
+                            try:
+                                _st_dt = datetime.datetime.fromisoformat(
+                                    str(session_started_at_utc).replace("Z", "+00:00"))
+                                if _st_dt.tzinfo is None:
+                                    _st_dt = _st_dt.replace(tzinfo=datetime.timezone.utc)
+                            except ValueError:
+                                _st_dt = _now_dt
+                        _age = max(0.0, (_now_dt - _st_dt).total_seconds())
+                        _remaining = MAX_SESSION_SECONDS - _age
+                        if _remaining < WARM_MIN_ATTEMPT_WALL_SEC:
+                            # Session exhausted: the rest of the batch
+                            # rolls to a fresh GPU (the driver starts
+                            # a new attempt for them).
+                            for _rest in specs[_idx:]:
+                                _r = {"task_id": _rest.task_id,
+                                      "output_prefix": _rest.output_prefix,
+                                      "run_id": batch_run_ids[_rest.task_id],
+                                      "status": "session_exhausted",
+                                      "reason": f"session remaining lifetime {_remaining:.0f}s "
+                                                f"< {WARM_MIN_ATTEMPT_WALL_SEC}s warm minimum"}
+                                batch_results.append(_r)
+                                _update_batch_state(args.production_task_id, _rest.task_id,
+                                                    "session_exhausted",
+                                                    batch_run_ids[_rest.task_id])
+                            break
+                        # Per-spec budget gate on this session: the
+                        # 25 CU session cap binds every spec on it,
+                        # each spec's own ledger binds that spec.
+                        _live_i = _inspect_live(_run_id_i)
+                        _rate_i = float(_live_i.get("rate") or 0.0) or float(
+                            live_rate_observed or 0.0) or float(
+                            getattr(args, "max_rate_cu_h", 14.0))
+                        _need_cu = (WARM_MIN_ATTEMPT_WALL_SEC / 3600.0 * _rate_i
+                                    + CLEANUP_RESERVE_CU)
+                        _remain_project = remaining_project_cu(_ledger_i)
+                        _remain_session = max(0.0, PER_SESSION_BUDGET_CU - _session_spent_cu)
+                        try:
+                            _headroom = (effective_balance_cu(
+                                float(_live_i.get("cu_balance") or 0.0), 0.0)
+                                - effective_hard_stop_cu(_ledger_i))
+                        except Exception:  # noqa: BLE001 - uncomputable gate fails closed
+                            _headroom = 0.0
+                        if (_remain_session < _need_cu
+                                and _remain_session <= min(_remain_project, _headroom)):
+                            for _rest in specs[_idx:]:
+                                _r = {"task_id": _rest.task_id,
+                                      "output_prefix": _rest.output_prefix,
+                                      "run_id": batch_run_ids[_rest.task_id],
+                                      "status": "session_exhausted",
+                                      "reason": f"session budget exhausted: {_remain_session:.2f} CU "
+                                                f"left of the 25.00 CU/session cap "
+                                                f"(need {_need_cu:.2f} CU)"}
+                                batch_results.append(_r)
+                                _update_batch_state(args.production_task_id, _rest.task_id,
+                                                    "session_exhausted",
+                                                    batch_run_ids[_rest.task_id])
+                            break
+                        if _remain_project < _need_cu or _headroom < _need_cu:
+                            _r = {"task_id": _spec_i.task_id,
+                                  "output_prefix": _spec_i.output_prefix,
+                                  "run_id": _run_id_i,
+                                  "status": "failed",
+                                  "reason": f"budget_insufficient: own ledger remainder "
+                                            f"{_remain_project:.2f} CU, live headroom "
+                                            f"{_headroom:.2f} CU, need {_need_cu:.2f} CU"}
+                            batch_results.append(_r)
+                            _update_batch_state(args.production_task_id, _spec_i.task_id,
+                                                "failed", _run_id_i)
+                            record({"event": "batch_spec_failed",
+                                    "batch_id": args.production_task_id, **_r})
+                            continue
+                        try:
+                            _budget_i = min(
+                                allowed_runtime_seconds(
+                                    _rate_i, _live_i["cu_balance"], _ledger_i,
+                                    session_spent_cu=_session_spent_cu, unbilled_cu=0.0),
+                                int(_remaining),
+                                getattr(args, "max_wall_sec", MAX_SESSION_SECONDS))
+                        except Exception as _e:  # noqa: BLE001 - session cap vs own ledger
+                            if _remain_session < _need_cu:
+                                for _rest in specs[_idx:]:
+                                    _r = {"task_id": _rest.task_id,
+                                          "output_prefix": _rest.output_prefix,
+                                          "run_id": batch_run_ids[_rest.task_id],
+                                          "status": "session_exhausted",
+                                          "reason": f"session budget exhausted: {str(_e)[:200]}"}
+                                    batch_results.append(_r)
+                                    _update_batch_state(args.production_task_id, _rest.task_id,
+                                                        "session_exhausted",
+                                                        batch_run_ids[_rest.task_id])
+                                break
+                            _r = {"task_id": _spec_i.task_id,
+                                  "output_prefix": _spec_i.output_prefix,
+                                  "run_id": _run_id_i,
+                                  "status": "failed",
+                                  "reason": f"budget_insufficient: {str(_e)[:200]}"}
+                            batch_results.append(_r)
+                            _update_batch_state(args.production_task_id, _spec_i.task_id,
+                                                "failed", _run_id_i)
+                            record({"event": "batch_spec_failed",
+                                    "batch_id": args.production_task_id, **_r})
+                            continue
+                        if _budget_i < 300:
+                            _r = {"task_id": _spec_i.task_id,
+                                  "output_prefix": _spec_i.output_prefix,
+                                  "run_id": _run_id_i,
+                                  "status": "failed",
+                                  "reason": f"budget_insufficient: allowed wall time "
+                                            f"{_budget_i}s < 300s floor"}
+                            batch_results.append(_r)
+                            _update_batch_state(args.production_task_id, _spec_i.task_id,
+                                                "failed", _run_id_i)
+                            record({"event": "batch_spec_failed",
+                                    "batch_id": args.production_task_id, **_r})
+                            continue
+                        _boot_i = _dispatch_warm_stage2(_spec_args_i, session, _spec_i,
+                                                        _run_dir_i, _budget_i, _rate_i, start)
+                        # The helper's deadline is start + budget: for
+                        # a later spec the budget is REMAINING wall
+                        # time, so the base is now, not the attempt
+                        # start.
+                        _deadline_base = time.monotonic()
+                    try:
+                        _result_i = _execute_spec_on_session(
+                            _spec_args_i, _spec_i, session, _run_dir_i, _boot_i, _budget_i,
+                            _deadline_base, _ledger_i, _ledger_path_i, gpu_info, attempts)
+                    except Exception as _e:  # noqa: BLE001 - per-spec failure, not batch death
+                        _r = {"task_id": _spec_i.task_id,
+                              "output_prefix": _spec_i.output_prefix,
+                              "run_id": _run_id_i,
+                              "status": "failed",
+                              "reason": f"{type(_e).__name__}: {_e}"[:500]}
+                        batch_results.append(_r)
+                        record({"event": "batch_spec_failed",
+                                "batch_id": args.production_task_id, **_r})
+                        if _is_deterministic_error(_e):
+                            _update_batch_state(args.production_task_id, _spec_i.task_id,
+                                                "failed", _run_id_i)
+                            batch_deterministic_error = _e
+                            break
+                        # Transient: keep the spec pending (retryable
+                        # on a later attempt) and try the next spec on
+                        # this still-live session.
+                        continue
+                    # Inline archive (local -> Drive, no GPU work)
+                    # before the next spec is injected.
+                    try:
+                        _delivery_i = deliver_variant_to_drive_idempotent(
+                            _spec_i.output_prefix, _run_id_i, _result_i["video"], spec=_spec_i)
+                    except Exception as _e:  # noqa: BLE001 - video is durable locally
+                        _manifest_update(_run_id_i, task_state="COMPLETED_AWAITING_ARCHIVE",
+                                         last_error=str(_e)[:500])
+                        _r = {"task_id": _spec_i.task_id,
+                              "output_prefix": _spec_i.output_prefix,
+                              "run_id": _run_id_i,
+                              "status": "awaiting_archive",
+                              "reason": f"archive_failed: {str(_e)[:300]}"}
+                        batch_results.append(_r)
+                        _update_batch_state(args.production_task_id, _spec_i.task_id,
+                                            "awaiting_archive", _run_id_i)
+                        record({"event": "batch_spec_awaiting_archive",
+                                "batch_id": args.production_task_id, **_r})
+                        continue
+                    _result_i["delivery"] = _delivery_i
+                    _manifest_update(_run_id_i, task_state="DRIVE_VERIFIED",
+                                     last_verified_stage="DRIVE_VERIFIED",
+                                     artifacts={"drive_file_id": _delivery_i.get("drive_file_id"),
+                                                "drive_output_folder_id": _delivery_i.get("drive_output_folder_id"),
+                                                "delivery_state": "DELIVERED"})
+                    _r = {"task_id": _spec_i.task_id,
+                          "output_prefix": _spec_i.output_prefix,
+                          "run_id": _run_id_i,
+                          "status": "completed",
+                          "delivery": _delivery_i}
+                    batch_results.append(_r)
+                    _update_batch_state(args.production_task_id, _spec_i.task_id,
+                                        "completed", _run_id_i)
+                    production_result = _result_i
+                    # Cumulative session spend estimate for the next
+                    # spec's gate (unbilled estimate from the session
+                    # start at the live rate).
+                    try:
+                        _session_spent_cu = max(
+                            _session_spent_cu,
+                            float(estimate_unbilled_cu(session_started_at_utc, _rate_i)))
+                    except Exception:  # noqa: BLE001 - estimate is best-effort only
+                        pass
+                if batch_deterministic_error is not None:
+                    raise batch_deterministic_error
+            else:
+                production_result = _execute_spec_on_session(
+                    args, spec, session, run_dir, boot, budget_sec, start,
+                    ledger, LEDGER_PATH, gpu_info, attempts)
         finally:
             # TASK-006 P0-A: the watchdog is deliberately NOT terminated
             # here. It is terminated only after a confirmed stop (outer
@@ -6210,8 +7400,38 @@ def _run_variant_inner(args) -> dict:
             # v0.3.0 M4: on healthy completion with --keep-warm-ttl > 0, arm
             # a bounded warm lease instead of stopping immediately. Fail-closed:
             # ANY error falls back to stop_and_verify_session(session).
-            keep_warm_ttl = _validate_keep_warm_ttl(getattr(args, "keep_warm_ttl", 0))
-            if _exc[0] is None and production_result is not None and keep_warm_ttl > 0:
+            # v0.4.0 M040-2 (REQ-07): the TTL is clamped to the
+            # compliant maximum AND to the session's remaining
+            # physical lifetime — never a startup/arm crash on an
+            # over-large request. A clamp is logged with its three
+            # lines (requested / cap / effective).
+            _ttl_raw = getattr(args, "keep_warm_ttl", 0)
+            _ttl_remaining = None
+            if session_started_at_utc:
+                try:
+                    _st_dt = datetime.datetime.fromisoformat(
+                        str(session_started_at_utc).replace("Z", "+00:00"))
+                    if _st_dt.tzinfo is None:
+                        _st_dt = _st_dt.replace(tzinfo=datetime.timezone.utc)
+                    _ttl_remaining = max(
+                        0, int(MAX_SESSION_SECONDS
+                                - (datetime.datetime.now(datetime.timezone.utc)
+                                   - _st_dt).total_seconds()))
+                except ValueError:
+                    _ttl_remaining = None
+            _ttl_decision = clamp_keep_warm_ttl(_ttl_raw,
+                                                session_remaining_sec=_ttl_remaining)
+            if _ttl_decision["clamped"]:
+                log_keep_warm_ttl_decision(_ttl_decision)
+            keep_warm_ttl = _ttl_decision["effective"]
+            # v0.4.0 M040-2: a batch arms the pool only when EVERY
+            # spec fully completed — an awaiting_archive spec or a
+            # session-exhausted remainder means the batch is not done,
+            # and arming would idle-burn CU for a next attempt that
+            # still has to allocate anyway.
+            _batch_arm_ok = (not batch_mode or bool(batch_results)) and all(
+                r.get("status") == "completed" for r in batch_results)
+            if _exc[0] is None and production_result is not None and keep_warm_ttl > 0 and _batch_arm_ok:
                 try:
                     from h3_session_watchdog import update_session_deadline
 
@@ -6306,21 +7526,68 @@ def _run_variant_inner(args) -> dict:
                 # §4.1): on the success path this records GPU_STOP_CONFIRMED;
                 # on any failure path it records FAILED with the real error.
                 # The Drive tail below runs only after this finally.
-                if _exc[0] is not None:
-                    _manifest_update(args.run_id, task_state="FAILED",
-                                     session_state="STOPPED" if stop_ok else "UNKNOWN",
-                                     last_error=f"{_exc[0].__name__}: {_exc[1]}"[:500])
-                elif stop_ok:
-                    _manifest_update(args.run_id, task_state="GPU_STOP_CONFIRMED",
-                                     session_state="STOPPED")
-                else:
-                    _manifest_update(args.run_id, task_state="FAILED",
-                                     session_state="UNKNOWN",
-                                     last_error="Stop not verified; run FAILED regardless of generated files")
+                # v0.4.0 M040-2: a batch spec that already reached a
+                # terminal state (e.g. COMPLETED_AWAITING_ARCHIVE
+                # after an inline archive failure) must NOT be moved
+                # back to FAILED / GPU_STOP_CONFIRMED — the manifest
+                # refuses it as an ANOMALY, so skip the write.
+                try:
+                    from h3_run_manifest import TERMINAL_STATES as _TERMINAL_STATES
+
+                    _cur_state = (load_run_manifest(ROOT, args.run_id) or {}).get("task_state")
+                    _is_terminal = _cur_state in _TERMINAL_STATES
+                except Exception:  # noqa: BLE001 - the write below decides
+                    _is_terminal = False
+                if not _is_terminal:
+                    if _exc[0] is not None:
+                        _manifest_update(args.run_id, task_state="FAILED",
+                                         session_state="STOPPED" if stop_ok else "UNKNOWN",
+                                         last_error=f"{_exc[0].__name__}: {_exc[1]}"[:500])
+                    elif stop_ok and _cur_state == "DRIVE_VERIFIED":
+                        # v0.4.0 M040-2: a batch spec already archived
+                        # inline is at DRIVE_VERIFIED; writing
+                        # GPU_STOP_CONFIRMED would be a backward move
+                        # the manifest refuses as an ANOMALY. Record
+                        # only the confirmed stop — the batch tail
+                        # promotes DRIVE_VERIFIED to TASK_COMPLETED.
+                        _manifest_update(args.run_id, session_state="STOPPED")
+                    elif stop_ok:
+                        _manifest_update(args.run_id, task_state="GPU_STOP_CONFIRMED",
+                                         session_state="STOPPED")
+                    else:
+                        _manifest_update(args.run_id, task_state="FAILED",
+                                         session_state="UNKNOWN",
+                                         last_error="Stop not verified; run FAILED regardless of generated files")
     if allocation_attempted and not created:
         raise RuntimeError("GPU allocation did not complete; repeated session checks found no allocation, but delayed assignment remains possible. Recheck sessions later.")
     if not stop_ok:
         raise RuntimeError("Stop not verified; run FAILED regardless of generated files")
+    if batch_mode:
+        # v0.4.0 M040-2: promote every archived spec to TASK_COMPLETED
+        # now that the stop is verified (the gate needs session_state
+        # STOPPED — passed explicitly per spec, since the finally only
+        # recorded it on the last spec's manifest). A warm-pooled
+        # session promotes through the WARM_POOLED + warm_lease_armed
+        # gate instead (same gate the single-spec tail uses).
+        for _r in batch_results:
+            if _r.get("status") != "completed":
+                continue
+            if warm_pooled:
+                _manifest_update(_r["run_id"], task_state="TASK_COMPLETED",
+                                 session_state="WARM_POOLED",
+                                 artifacts={"warm_lease_armed": True,
+                                            "warm_expires_at_utc": warm_expires_at_utc})
+            else:
+                _manifest_update(_r["run_id"], task_state="TASK_COMPLETED",
+                                 session_state="STOPPED")
+        return {
+            "batch_id": args.production_task_id,
+            "results": batch_results,
+            "session": session,
+            "stop_ok": stop_ok,
+            "warm_pooled": warm_pooled,
+            "production_result": production_result,
+        }
     if production_result is None:
         raise RuntimeError("run_variant reached unreachable state")
     # Archive only when the stop is confirmed AND the local MP4 was
@@ -6348,6 +7615,119 @@ def _run_variant_inner(args) -> dict:
                                 "delivery_state": "DELIVERED"})
     _manifest_update(args.run_id, task_state="TASK_COMPLETED")
     return production_result
+
+
+def _execute_spec_on_session(args, spec, session, run_dir, boot, budget_sec,
+                             start, ledger, ledger_path, gpu_info, attempts) -> dict:
+    """Run ONE spec's inference + validation + local download on a live
+    session (v0.4.0 M040-2 refactor: this is the tail _run_variant_inner
+    used to inline for its single spec, extracted verbatim so a batch
+    can run it once per spec on the SAME session).
+
+    The caller owns the session lifecycle: it allocated the GPU,
+    started the watchdog and dispatched the bootstrap (cold) or the
+    warm stage-2 bundle for this spec, and it stops the session (or
+    arms the warm pool) afterwards. This helper only launches the
+    worker, waits for VIDEO_READY, verifies the remote MP4, downloads
+    and validates the local MP4, and returns the production_result —
+    exactly as the old inline tail did. It does NOT archive to Drive:
+    single-spec callers archive after the stop is verified (the
+    historical order); batch callers archive each spec inline, right
+    after this returns, while the session stays live (the upload is
+    local -> Drive and performs no GPU work — the session is billed
+    by wall clock either way).
+    """
+    variant = spec.output_prefix
+    renewal_state = boot["renewal_state"]
+    # Recoverable control plane (TASK-005 §4.2): short-start the
+    # detached worker, then poll its durable state file. The old
+    # single long blocking exec is gone: a controller restart no
+    # longer loses the worker's progress, and `resume` can pick
+    # the run back up from the manifest + state file.
+    launch = launch_worker(session, bundled=bool(boot.get("bundled")))
+    record({"event": "worker_launched", "variant": variant, "session": session, "launch": launch})
+    # TASK-006 P1-B: record the launch durably. Resume uses it
+    # to tell "worker launched but unobservable" (refuse, never
+    # double-launch) from "worker never launched" (resume the
+    # bootstrap).
+    _manifest_update(args.run_id, bootstrap={
+        "steps": {"launch_worker": {"state": "done", "at_utc": _utc_now_iso()}}})
+    try:
+        worker_state = wait_for_worker(
+            session, args.run_id, variant,
+            deadline_monotonic=start + budget_sec,
+            poll_interval_sec=getattr(args, "poll_interval_sec", 60),
+            on_state=_make_worker_state_handler(
+                args.run_id, session, run_dir, renewal_state))
+        done_info = check_job_done_info(worker_state.get("output"), variant, spec)
+    except Exception:
+        # Pull the server log before the session stops: it holds
+        # the /prompt rejection detail the worker output may lack.
+        download_remote_comfyui_log(session, run_dir)
+        raise
+    record({"event": "worker_done", "variant": variant, "session": session, "done": done_info})
+    _manifest_update(args.run_id, task_state="INFERENCE_COMPLETED",
+                     last_verified_stage="INFERENCE_COMPLETED",
+                     artifacts={"delivery_state": "TEMPORARY"})
+    # TASK-006 P1-A: record AFTER the TEMPORARY update, so a
+    # worker upload is not clobbered back to TEMPORARY by it.
+    # The tail re-verifies the recorded Drive id server-side
+    # against the local MP4 before marking DRIVE_VERIFIED, so
+    # a worker upload never skips the controller's independent
+    # verification. Absent evidence means the controller-side
+    # fallback delivers instead.
+    _record_remote_upload(args.run_id, worker_state)
+    record({"event": "delivery_state", "variant": variant, "run_id": args.run_id, "state": "INFERENCE_COMPLETED"})
+    # Independent remote verification of the real MP4 BEFORE any
+    # download: the file must exist and ffprobe must read the
+    # spec's total frames at the spec fps and output size. Only
+    # then is the download allowed; the local ffprobe validation
+    # after download is a second, independent check before any
+    # success report.
+    output_check = exec_script(session, ROOT / "h3_output_check.py", timeout=180,
+                               env={"H3_VARIANT": variant,
+                                    "H3_EXPECTED_FRAMES": str(spec.total_frames),
+                                    "H3_EXPECTED_FPS": str(spec.fps),
+                                    "H3_OUTPUT_WIDTH": str(spec.output_width),
+                                    "H3_OUTPUT_HEIGHT": str(spec.output_height)})
+    checked = check_remote_output(output_check, variant, spec)
+    record({"event": "remote_output_checked", "variant": variant, "session": session, "checked": checked})
+    record({"event": "delivery_state", "variant": variant, "run_id": args.run_id, "state": "REMOTE_MP4_VALIDATED"})
+    # Download the submitted workflow the worker validated, for audit.
+    try:
+        run_cli(["download", "-s", session, REMOTE + "/workflow_submitted.json", str(run_dir / f"workflow_{variant}_submitted_remote.json")], timeout=120)
+    except Exception:
+        pass
+    info = download_and_validate_variant(session, variant, args.run_id, spec)
+    _manifest_update(args.run_id, task_state="VIDEO_VALIDATED",
+                     last_verified_stage="VIDEO_VALIDATED",
+                     artifacts={"local_sha256": info["sha256"],
+                                "local_frames": info["frame_count"],
+                                "delivery_state": "COMPLETE_LOCAL"})
+    # The local MP4 is now on Muse-controlled persistent storage:
+    # the artifact is durable before the GPU stop (TASK-005 §5).
+    _manifest_update(args.run_id, task_state="ARTIFACT_DURABLE")
+    record({"event": "version_downloaded", "variant": variant, "session": session, "sha256": info["sha256"], "frames": info["frame_count"]})
+    record({"event": "delivery_state", "variant": variant, "run_id": args.run_id,
+            "state": "LOCAL_MP4_DOWNLOADED"})
+    record({"event": "delivery_state", "variant": variant, "run_id": args.run_id,
+            "state": "LOCAL_MP4_VALIDATED"})
+    live = _inspect_live(args.run_id)
+    ledger = reconcile_budget(ledger, live["cu_balance"], ledger_path)
+    # No return here in the single-spec caller: the GPU must be
+    # stopped (outer finally) BEFORE any Drive upload. The result
+    # is stored and delivered after the stop is verified; see the
+    # tail of _run_variant_inner. (Batch callers archive inline
+    # instead — see the helper docstring.)
+    return {
+        "variant": variant, "run_id": args.run_id, "session": session, "gpu": gpu_info,
+        "attempts": attempts, "video": info, "ledger": {k: v for k, v in ledger.items() if not k.startswith("_")},
+        "live_balance_cu": live["cu_balance"], "live_rate_cu_h": live["rate"],
+        "delivery": {"state": "LOCAL_MP4_VALIDATED", "variant": variant, "run_id": args.run_id,
+                     "local_video_validated": True},
+    }
+
+
 
 
 def test_or_run(args):
@@ -6491,12 +7871,33 @@ def main():
                         help="Legacy A/B fixture only: builds the equivalent "
                              "TaskSpec from the frozen poster contract. New "
                              "tasks must use --task-spec instead.")
-    parser.add_argument("--task-spec", default=None,
+    parser.add_argument("--task-spec", default=None, action="append",
                         help="Path to a generic task-spec JSON file "
-                             "(see h3_task_spec.py). When given, --variant "
-                             "must not be passed; the run is fully driven "
-                             "by the spec and --production-task-id must "
-                             "match the spec's task_id.")
+                             "(see h3_task_spec.py). Repeatable: "
+                             "--task-spec A.json --task-spec B.json runs "
+                             "a multi-spec batch (v0.4.0 M040-2) in one "
+                             "GPU session. When given, --variant "
+                             "must not be passed; a single --task-spec "
+                             "run is fully driven by the spec and "
+                             "--production-task-id must match the "
+                             "spec's task_id (in batch mode "
+                             "--production-task-id names the batch and "
+                             "each spec keeps its own task_id).")
+    parser.add_argument("--batch-spec", default=None,
+                        help="Path to a batch JSON file (v0.4.0 M040-2): "
+                             "a list of task-spec paths (relative to the "
+                             "batch file) or inline task-spec objects. "
+                             "Equivalent to repeating --task-spec.")
+    parser.add_argument("--warm-claim-policy",
+                        choices=WARM_CLAIM_POLICIES,
+                        default=WARM_CLAIM_POLICY_DEFAULT,
+                        help="v0.4.0 M040-2 (REQ-08): warm-pool claim fee "
+                             "gate. 'attempt-anyway' (default) gates the "
+                             "claim on the claiming task's own ledger + "
+                             "live balance + remaining session lifetime; "
+                             "'strict' keeps the old v0.3.0 M4 gate "
+                             "(prior session spend + estimate + 0.75 CU "
+                             "<= 25.00 CU/session).")
     parser.add_argument("--run-id", default="")
     parser.add_argument("--auto-recover", action="store_true",
                         help="TASK-008: run as the deliver supervisor instead of a "
@@ -6537,7 +7938,8 @@ def main():
                              "always uses legacy.")
     parser.add_argument("--keep-warm-ttl", type=int, default=0,
                         help="v0.3.0 M4: keep GPU session warm after healthy completion for N seconds "
-                             "(0 disables; valid 0 or 60..900).")
+                             "(0 disables; valid 0 or >= 60 — values above 3600 clamp to 3600, "
+                             "v0.4.0 M040-2 REQ-07).")
     parser.add_argument("--max-rate-cu-h", type=float, default=14.0)
     parser.add_argument("--max-wall-sec", type=int, default=MAX_SESSION_SECONDS)
     parser.add_argument("--poll-interval-sec", type=int, default=60,
@@ -6555,7 +7957,17 @@ def main():
     a = parser.parse_args()
     _COLAB_AUTH = a.colab_auth
     try:
-        a.keep_warm_ttl = _validate_keep_warm_ttl(a.keep_warm_ttl)
+        # v0.4.0 M040-2 (REQ-07): an over-large TTL is clamped, never
+        # a startup error; the clamp is logged with its three lines
+        # (requested / cap / effective).
+        _ttl_decision = clamp_keep_warm_ttl(a.keep_warm_ttl)
+    except ValueError as e:
+        parser.error(str(e))
+    a.keep_warm_ttl = _ttl_decision["effective"]
+    if _ttl_decision["clamped"]:
+        log_keep_warm_ttl_decision(_ttl_decision)
+    try:
+        a.warm_claim_policy = resolve_warm_claim_policy(a)
     except ValueError as e:
         parser.error(str(e))
     try:

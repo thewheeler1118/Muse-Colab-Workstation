@@ -154,11 +154,13 @@ class AuthorizationExtendedParamsTest(unittest.TestCase):
     allocation_rounds None, an int >= 1, 0, or the exact string
     "unlimited" (v0.4.0 M040-1 removed the old 1..5 cap);
     bootstrap_mode None or bundled|legacy, keep_warm_ttl 0 (OFF, the
-    default) or 60..900. Every boundary is pinned: the values just
-    inside and just outside each range, plus bool / non-int /
-    wrong-case rejections (the adapter is stricter than the
-    controller's int()/lower() coercions by design — a wrong-typed
-    value is refused at 0 CU, never coerced into a live run).
+    default) or >= 60 (v0.4.0 M040-2: no adapter-side upper bound —
+    the controller clamps anything above 3600). Every boundary is
+    pinned: the values just inside and just outside each range, plus
+    bool / non-int / wrong-case rejections (the adapter is stricter
+    than the controller's int()/lower() coercions by design — a
+    wrong-typed value is refused at 0 CU, never coerced into a live
+    run).
     """
 
     def _spec_file(self, tmp: Path) -> Path:
@@ -227,13 +229,15 @@ class AuthorizationExtendedParamsTest(unittest.TestCase):
         self.assertNotIn("--bootstrap-mode", args)
 
     def test_keep_warm_ttl_boundaries_accepted_and_mapped(self):
-        for ttl in (0, 60, 900):
+        # v0.4.0 M040-2: 1800 and 3600 are legal; 7200 is accepted by
+        # the adapter and clamped to 3600 by the controller (REQ-07).
+        for ttl in (0, 60, 900, 1800, 3600, 7200):
             args = self._args(keep_warm_ttl=ttl)
             self.assertEqual(
                 self._flag_value(args, "--keep-warm-ttl"), str(ttl))
 
     def test_keep_warm_ttl_out_of_range_rejected(self):
-        for ttl in (59, 901, -1, 1):
+        for ttl in (59, -1, 1):
             with self.assertRaises(ValueError, msg=f"ttl={ttl}"):
                 Authorization(
                     production_task_id=FAKE_TASK_ID, keep_warm_ttl=ttl)
@@ -747,6 +751,91 @@ class RestartCheckTriStateTest(unittest.TestCase):
             )
             self.assertEqual(result["manifests"][2]["time_source"], "none")
             self.assertIsNone(result["manifests"][2]["sort_time"])
+
+
+class BatchWarmClaimAdapterTest(unittest.TestCase):
+    """v0.4.0 M040-2: batch selection + warm-claim policy mapping."""
+
+    def _spec_file(self, tmp: Path, name: str = "spec.json") -> Path:
+        path = tmp / name
+        path.write_text(json.dumps(_valid_spec_dict()), encoding="utf-8")
+        return path
+
+    def _args(self, auth, spec_path):
+        return to_wrapper_args(auth, spec_path)
+
+    def test_extra_task_specs_map_in_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            spec1 = self._spec_file(tmp, "spec1.json")
+            spec2 = self._spec_file(tmp, "spec2.json")
+            spec3 = self._spec_file(tmp, "spec3.json")
+            auth = Authorization(
+                production_task_id=FAKE_TASK_ID, confirm_live=True,
+                task_spec_paths=(str(spec2), str(spec3)))
+            args = self._args(auth, spec1)
+            self.assertEqual(
+                [args[i + 1] for i, a in enumerate(args)
+                 if a == "--task-spec"],
+                [str(spec1), str(spec2), str(spec3)])
+            self.assertNotIn("--batch-spec", args)
+
+    def test_batch_spec_maps_and_excludes_task_spec(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            batch = tmp / "batch.json"
+            batch.write_text("[]", encoding="utf-8")
+            auth = Authorization(
+                production_task_id=FAKE_TASK_ID, confirm_live=True,
+                batch_spec=str(batch))
+            args = self._args(auth, None)
+            self.assertIn("--batch-spec", args)
+            self.assertEqual(
+                args[args.index("--batch-spec") + 1], str(batch))
+            self.assertNotIn("--task-spec", args)
+
+    def test_batch_spec_and_task_spec_conflict_refuses(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            spec1 = self._spec_file(tmp, "spec1.json")
+            batch = tmp / "batch.json"
+            batch.write_text("[]", encoding="utf-8")
+            auth = Authorization(
+                production_task_id=FAKE_TASK_ID, confirm_live=True,
+                batch_spec=str(batch))
+            with self.assertRaises(ValueError):
+                self._args(auth, spec1)
+            with self.assertRaises(ValueError):
+                Authorization(
+                    production_task_id=FAKE_TASK_ID,
+                    batch_spec=str(batch),
+                    task_spec_paths=(str(spec1),))
+
+    def test_warm_claim_policy_maps_explicitly(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            spec1 = self._spec_file(tmp, "spec1.json")
+            for policy in ("strict", "attempt-anyway"):
+                auth = Authorization(
+                    production_task_id=FAKE_TASK_ID, confirm_live=True,
+                    warm_claim_policy=policy)
+                args = self._args(auth, spec1)
+                self.assertEqual(
+                    args[args.index("--warm-claim-policy") + 1], policy)
+            # The default (attempt-anyway) is mapped explicitly too.
+            auth = Authorization(
+                production_task_id=FAKE_TASK_ID, confirm_live=True)
+            args = self._args(auth, spec1)
+            self.assertEqual(
+                args[args.index("--warm-claim-policy") + 1],
+                "attempt-anyway")
+
+    def test_warm_claim_policy_rejects_other_values(self):
+        for policy in ("dynamic", "STRICT", "", 1, True):
+            with self.assertRaises(ValueError, msg=f"policy={policy!r}"):
+                Authorization(
+                    production_task_id=FAKE_TASK_ID,
+                    warm_claim_policy=policy)
 
 
 class HookNonEquivalenceTest(unittest.TestCase):

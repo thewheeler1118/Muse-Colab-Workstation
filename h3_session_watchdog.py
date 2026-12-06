@@ -211,6 +211,57 @@ def mark_session_stopped(session_id: str, confirmed_state, path: Path = STATE_PA
     return rec is not None
 
 
+def rebind_session_task(session_id: str, production_task_id: str, run_id: str,
+                        deadline_utc: str, path: Path = STATE_PATH) -> dict | None:
+    """Atomically rebind a managed session to a new task/run (v0.4.0
+    M040-2, REQ-06 — the cross-task warm-pool handover fix).
+
+    A warm-pooled session's managed record still names the task that
+    armed the pool (A). When a new task (B) claims that session, the
+    record MUST name B before B's watchdog starts: `watch()` refuses
+    to start (exit 1) when the record's production_task_id differs
+    from the `--production-task-id` it was started with, and that
+    refusal was the DUAL warm-handover failure (B's watchdog exited
+    with code 1 thirteen seconds after a successful claim, the
+    session was stopped, and B fell back to a cold allocation).
+
+    The rebind is one load-modify-save under the state lock (see
+    `_mutate_session`): production_task_id, run_id and deadline_utc
+    move together and the record version bumps by exactly one, so no
+    concurrent writer can observe or produce a half-rebound record.
+
+    Only an `active` record is rebound. A missing record or a record
+    that is stopped / failed returns None (the caller then fails
+    closed through the normal watchdog-readiness gate — it must never
+    resurrect a stopped session by rebinding it). An unparseable
+    deadline raises ValueError: a watchdog that cannot parse its
+    deadline refuses to start, so a bad deadline must not land.
+    Returns the updated record, or None when there is nothing active
+    to rebind."""
+    if not session_id or not production_task_id or not run_id or not deadline_utc:
+        raise ValueError(
+            "rebind_session_task needs a session id, production task id, "
+            "run id and deadline (all non-empty)")
+    try:
+        datetime.datetime.fromisoformat(str(deadline_utc).replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(
+            f"rebind_session_task deadline is not a parseable UTC timestamp: "
+            f"{deadline_utc!r}") from None
+
+    def _rebind(s: dict) -> bool:
+        if s.get("status") != "active":
+            return False
+        s["production_task_id"] = production_task_id
+        s["run_id"] = run_id
+        s["deadline_utc"] = deadline_utc
+        s["rebound_at_utc"] = _utc_now()
+        return True
+
+    rec, changed = _mutate_session(session_id, path, _rebind)
+    return rec if changed else None
+
+
 def update_session_deadline(session_id: str, deadline_utc: str, path: Path = STATE_PATH) -> dict | None:
     """Replace a managed session's watchdog deadline (e.g. after the GPU
     probe, when the controller knows the actual live rate and the
@@ -664,6 +715,11 @@ def main() -> int:
                    help="Path the watchdog writes its readiness proof to once startup is confirmed.")
     p = sub.add_parser("reconcile")
     p.add_argument("--colab-auth", default="adc")
+    p = sub.add_parser("rebind")
+    p.add_argument("--session", required=True)
+    p.add_argument("--production-task-id", required=True)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--deadline-utc", required=True)
     p = sub.add_parser("stop")
     p.add_argument("--session", required=True)
     p.add_argument("--colab-auth", default="adc")
@@ -679,6 +735,15 @@ def main() -> int:
                      ready_path=Path(a.ready_file) if a.ready_file else None)
     if a.cmd == "reconcile":
         print(json.dumps(reconcile_on_startup(a.colab_auth), indent=2))
+        return 0
+    if a.cmd == "rebind":
+        rec = rebind_session_task(a.session, a.production_task_id,
+                                  a.run_id, a.deadline_utc)
+        if rec is None:
+            print(f"rebind: no active managed record for {a.session}; "
+                  "nothing rebound", file=sys.stderr)
+            return 1
+        print(json.dumps(rec, indent=2))
         return 0
     if a.cmd == "stop":
         result = stop_managed_session(a.session, a.colab_auth)
