@@ -789,5 +789,42 @@ class BatchSameSessionChainTest(unittest.TestCase):
         self.assertNotIn("refused backward move", self.h.audit_jsonl_text())
 
 
+# ---------------------------------------------------------------------------
+# Shared run-id generators: uniqueness at queue wave rates
+# (follow-up fix for the ac0503e main-CI failure)
+# ---------------------------------------------------------------------------
+
+class FreshRunIdUniquenessTest(unittest.TestCase):
+    """Both run-id generators must stay unique at the wave rates the
+    queue test produces (~7000-8000 ids inside a few second-stamps:
+    mocked sleep compresses thousands of waves into ~8 stamps).
+
+    With the old 24-bit suffix the M040-1 restart test failed main CI
+    twice in a row (6720 != 6721, then 7935 != 7936 — exactly one
+    duplicate each; Monte Carlo gives a 15-36% collision chance per
+    run at those rates). The batch path derives its per-spec run ids
+    from _fresh_run_id too, so the same entropy is M040-2-relevant.
+    20,000 ids per generator is ~3x the CI wave count; at 48 bits the
+    collision expectation is ~1e-6, so a failure here means the
+    entropy regressed, not bad luck.
+    """
+
+    def test_fresh_run_id_unique_at_queue_rates(self):
+        import re
+
+        ids = [hc._fresh_run_id() for _ in range(20000)]
+        self.assertEqual(len(set(ids)), len(ids))
+        for rid in ids[:100]:
+            self.assertRegex(rid, r"^h3-\d{8}T\d{6}Z-[0-9a-f]{12}$")
+
+    def test_create_run_id_unique_at_queue_rates(self):
+        import re
+
+        ids = [hc.create_run_id() for _ in range(20000)]
+        self.assertEqual(len(set(ids)), len(ids))
+        for rid in ids[:100]:
+            self.assertRegex(rid, r"^h3-\d{8}T\d{6}Z-[0-9a-f]{12}$")
+
+
 if __name__ == "__main__":
     unittest.main()

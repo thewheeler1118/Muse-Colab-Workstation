@@ -671,8 +671,8 @@
     },
     {
       "path": "h3_controller.py",
-      "size_bytes": 413556,
-      "sha256": "e84419b0e664f8baf2a3ba9a6290e74cc99738778e74976826cb0c7b80a8028e",
+      "size_bytes": 414334,
+      "sha256": "2c84c1f850849e10c6daa047e702542a8509f0606a9263f1d7243559d6dae7b5",
       "role": "Run orchestration: preflight, allocation, mount, worker exec, download, stop"
     },
     {
@@ -1409,8 +1409,8 @@
     },
     {
       "path": "tests/test_v040_m2_batch_warm.py",
-      "size_bytes": 35909,
-      "sha256": "0396561bab59e06b7916aa0958350824ad6679ba57e06b064c92e548f97b57d9",
+      "size_bytes": 37515,
+      "sha256": "be43d0677f10f8c85caf548ed6cbc59df66cc4a189814b80f2f71a59ce913811",
       "role": "Tests"
     },
     {
