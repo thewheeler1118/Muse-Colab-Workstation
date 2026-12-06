@@ -65,9 +65,14 @@ def _manifest(root, run_id, state, session_id=None, session_state=None,
     if state in ("GPU_ALLOCATED", "WORKER_STARTED", "MODELS_READY",
                  "VIDEO_VALIDATED", "GPU_STOP_CONFIRMED", "DRIVE_VERIFIED",
                  "TASK_COMPLETED", "FAILED", "COMPLETED_AWAITING_ARCHIVE"):
+        # The walk goes through GPU_ALLOCATED, so the manifest records
+        # that stage too (production's post-allocation move records it):
+        # these manifests represent runs that obtained a GPU, and the
+        # attempt counter reads last_verified_stage.
         rm.update_run(root, run_id, session_id=session_id or "muse-h3-test",
                       session_state=session_state or "ACTIVE",
-                      task_state="GPU_ALLOCATED")
+                      task_state="GPU_ALLOCATED",
+                      last_verified_stage="GPU_ALLOCATED")
     chain = {"WORKER_STARTED": ["WORKER_STARTED"],
              "MODELS_READY": ["WORKER_STARTED", "MODELS_READY"],
              "VIDEO_VALIDATED": ["WORKER_STARTED", "MODELS_READY",
@@ -332,13 +337,31 @@ class DeliverTest(unittest.TestCase):
         self.run_variant.assert_not_called()
 
     def test_deadline_passed(self):
+        # v0.4.0 M040-1 (REQ-02): the task (metric) deadline no longer
+        # refuses a queued task — queueing is bounded by the queue
+        # deadline and the budget, never by the metric deadline or the
+        # 2700 s new-attempt margin. A deadline 10 minutes away still
+        # proceeds to a new attempt.
         _manifest(self.root, "run-1", "FAILED")
         _ledger(self.root)
         soon = _fmt(datetime.now(timezone.utc) + timedelta(minutes=10))
+        self.run_variant.return_value = {
+            "delivery": {"drive_file_id": "drive-file-2"}}
         result = hc.deliver_task(self._args(task_deadline_utc=soon))
-        self.assertFalse(result["delivered"])
-        self.assertEqual(result["outcome"], "deadline_passed")
-        self.run_variant.assert_not_called()
+        self.assertTrue(result["delivered"])
+        self.assertEqual(result["outcome"], "new_attempt_succeeded")
+        self.assertEqual(self.run_variant.call_count, 1)
+
+    def test_past_queue_deadline_refuses(self):
+        # The queue deadline itself is a hard bound: an explicit
+        # queue deadline already in the past refuses before any
+        # attempt (and a stored deadline is inherited, so a re-entry
+        # after expiry reports queue_timeout instead of queueing on).
+        _manifest(self.root, "run-1", "FAILED")
+        _ledger(self.root)
+        past = _fmt(datetime.now(timezone.utc) - timedelta(minutes=10))
+        with self.assertRaises(RuntimeError):
+            hc.deliver_task(self._args(queue_deadline_utc=past))
 
     def test_inflight_resume_refused_live_session_blocks(self):
         _manifest(self.root, "run-1", "VIDEO_VALIDATED")
@@ -378,13 +401,15 @@ class DeliverTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             hc.deliver_task(self._args(max_task_attempts=0))
         with self.assertRaises(RuntimeError):
-            hc.deliver_task(self._args(max_task_attempts=4))
-        # 3 is legal: it proceeds to the spec gate (no runs exist, so
-        # the attempt path is reached and the stubbed run succeeds).
+            hc.deliver_task(self._args(max_task_attempts=11))
+        # v0.4.0 M040-1: the legal range is 1..10 (was 1..3). 4 and 10
+        # proceed to the spec gate (no runs exist, so the attempt path
+        # is reached and the stubbed run succeeds).
         self.run_variant.return_value = {"delivery": {"drive_file_id": "x"}}
-        result = hc.deliver_task(self._args(max_task_attempts=3))
-        self.assertTrue(result["delivered"])
-        self.assertEqual(result["max_task_attempts"], 3)
+        for legal in (4, 10):
+            result = hc.deliver_task(self._args(max_task_attempts=legal))
+            self.assertTrue(result["delivered"])
+            self.assertEqual(result["max_task_attempts"], legal)
 
 
 class WaitForSessionStoppedTest(unittest.TestCase):

@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-11-24",
+  "generated_utc": "2026-12-06",
   "source": "~/workspace/Muse_Colab_H3_Drive_v3/ (production baseline; verbatim copies SHA-256-verified at migration)",
   "note": "Every file in this repo except SOURCE_MANIFEST.json itself. Regenerate after any change; verify with scripts/verify_manifest.py. Excluded by policy and therefore absent: model weights, poster binary, MP4s, live ledgers/sessions/depot state, .venv, __pycache__.",
   "files": [
@@ -41,8 +41,8 @@
     },
     {
       "path": "CHANGELOG.md",
-      "size_bytes": 54012,
-      "sha256": "6d0430cd5d6339d8f5c279ae55a15ce4864e13b7c1746d84cd9c65442f634249",
+      "size_bytes": 56822,
+      "sha256": "bb25fd9ea678115e07575e71970d7c4afad3fbd508db4345f30936a3af832a10",
       "role": "Supporting file"
     },
     {
@@ -77,8 +77,8 @@
     },
     {
       "path": "adapters/muse/adapter.py",
-      "size_bytes": 17676,
-      "sha256": "80eff225aad944711ca1c733aa9e95af147730a4254829609dd8c60b9e72aa36",
+      "size_bytes": 22105,
+      "sha256": "c41eda9a02a7a5b54fcd7249bb95bc8fbbaad6f8e758eb49d647e756cd70a718",
       "role": "Supporting file"
     },
     {
@@ -533,8 +533,8 @@
     },
     {
       "path": "docs/runbooks/production-run.md",
-      "size_bytes": 6236,
-      "sha256": "663dc1b5cbe61d6a468779d9ea0d5360134284714368aa7992cf30ef293ab3b6",
+      "size_bytes": 7689,
+      "sha256": "f236dd740932cbe20cfeb2e72cee3a82f41da767cc25d96337597494ae6271d0",
       "role": "Documentation / evidence"
     },
     {
@@ -671,8 +671,8 @@
     },
     {
       "path": "h3_controller.py",
-      "size_bytes": 303144,
-      "sha256": "8c52f8a733dc6f10458cf28e80e68832fc1e5f05a360dd6c3bd01ff7e2a4e2e6",
+      "size_bytes": 339392,
+      "sha256": "5d582c01078b86da88af507bf67fc292b867181625198efe812b3c5598e7c28e",
       "role": "Run orchestration: preflight, allocation, mount, worker exec, download, stop"
     },
     {
@@ -1001,8 +1001,8 @@
     },
     {
       "path": "scripts/run_h3_task.sh",
-      "size_bytes": 9041,
-      "sha256": "9b2dd54f9884461105f249358e9f645583795628cce573c7be69299409027f30",
+      "size_bytes": 11771,
+      "sha256": "580938e52aa92e4ef7028f2638a8c2f7d350183f9e61f4914656f739b7cee939",
       "role": "Operator wrapper / offline check"
     },
     {
@@ -1097,8 +1097,8 @@
     },
     {
       "path": "tests/test_deliver.py",
-      "size_bytes": 23627,
-      "sha256": "1488a5d1ed2fe60fc7e62d52d66ae6c075636f2550065f9a47dce918e3d4d123",
+      "size_bytes": 25070,
+      "sha256": "ee8587d81701b644dd9e410691605cd5b5cc77009c38d699a6a04bf28c3c9658",
       "role": "Tests"
     },
     {
@@ -1169,8 +1169,8 @@
     },
     {
       "path": "tests/test_fault_injection.py",
-      "size_bytes": 62326,
-      "sha256": "ca912f8046051171fc2dec0c343167b2490b528c1e1627d44bf94f4e8f905d8c",
+      "size_bytes": 62972,
+      "sha256": "15b41add26e7a5f813b5295c9c2805f8b7bc82771e93737c0517d4d1f39d2307",
       "role": "Tests"
     },
     {
@@ -1211,8 +1211,8 @@
     },
     {
       "path": "tests/test_muse_adapter.py",
-      "size_bytes": 29484,
-      "sha256": "d5d52d5ab1a240ddbc8c25b8051fd9c2ef0f6e8e572d0fb0f0b3d908e9d32b99",
+      "size_bytes": 32467,
+      "sha256": "b66e8d83fe7aab5d627d5251255808daa47c83c8687cb46c7405a6ee7b777aff",
       "role": "Tests"
     },
     {
@@ -1253,8 +1253,8 @@
     },
     {
       "path": "tests/test_run_h3_task_script.py",
-      "size_bytes": 7981,
-      "sha256": "6e8fbc0afe6b9a299e30a1df839a5bee75d2734c8936a5c21137553c9deff38c",
+      "size_bytes": 11353,
+      "sha256": "1d3361baaca09eb9838013e108a1f370a82843a0f6f3d424573cd76250ac863c",
       "role": "Tests"
     },
     {
@@ -1325,8 +1325,8 @@
     },
     {
       "path": "tests/test_v030_m1_backoff.py",
-      "size_bytes": 13884,
-      "sha256": "a38c2c7d69b15084b5ef127ebda93bd2df5881387ae8c56323ecd942a81d13c8",
+      "size_bytes": 14628,
+      "sha256": "4143ec5011db6154fcb00fa04611833c5d18da159689bba8ecc7509617471b2e",
       "role": "Tests"
     },
     {
@@ -1355,8 +1355,8 @@
     },
     {
       "path": "tests/test_v031_hotfix_session_recovery.py",
-      "size_bytes": 45699,
-      "sha256": "2da579784d310bc8ac969de9ce16c49b87f7ffe7011db24c3924422ed6249fb8",
+      "size_bytes": 48687,
+      "sha256": "d20555c470a638b5cc98f9944e7493d14621b531c4114f791e81f161aefb8e35",
       "role": "Tests"
     },
     {
@@ -1399,6 +1399,12 @@
       "path": "tests/test_v032_r6_g4_fallback.py",
       "size_bytes": 6114,
       "sha256": "99eedc14a75c373bd37fb435afb5ac7e94f600dd408bc3d0d527533bf4f4e78e",
+      "role": "Tests"
+    },
+    {
+      "path": "tests/test_v040_m1_queue.py",
+      "size_bytes": 27928,
+      "sha256": "e97bc3189dca961790c5d62fcba244e8d920e00206dece770f4f42b5f81f31c8",
       "role": "Tests"
     },
     {

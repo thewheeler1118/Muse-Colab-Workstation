@@ -134,10 +134,14 @@ class AuthorizationTest(unittest.TestCase):
             self.assertNotIn("new", args)
 
     def test_max_attempts_out_of_range_rejected(self):
-        with self.assertRaises(ValueError):
-            Authorization(production_task_id=FAKE_TASK_ID, max_task_attempts=4)
-        with self.assertRaises(ValueError):
-            Authorization(production_task_id=FAKE_TASK_ID, max_task_attempts=0)
+        # v0.4.0 M040-1: the legal range is 1..10 (was 1..3).
+        for legal in (4, 10):
+            Authorization(production_task_id=FAKE_TASK_ID,
+                          max_task_attempts=legal)
+        for bad in (0, 11, -1):
+            with self.assertRaises(ValueError, msg=f"max_task_attempts={bad}"):
+                Authorization(production_task_id=FAKE_TASK_ID,
+                              max_task_attempts=bad)
 
     def test_empty_task_id_rejected(self):
         with self.assertRaises(ValueError):
@@ -147,13 +151,14 @@ class AuthorizationTest(unittest.TestCase):
 class AuthorizationExtendedParamsTest(unittest.TestCase):
     """TASK-RELEASE-V032 R5: explicit M1/M2/M4 wrapper options.
 
-    allocation_rounds None or 1..5, bootstrap_mode None or
-    bundled|legacy, keep_warm_ttl 0 (OFF, the default) or 60..900.
-    Every boundary is pinned: the values just inside and just
-    outside each range, plus bool / non-int / wrong-case rejections
-    (the adapter is stricter than the controller's int()/lower()
-    coercions by design — a wrong-typed value is refused at 0 CU,
-    never coerced into a live run).
+    allocation_rounds None, an int >= 1, 0, or the exact string
+    "unlimited" (v0.4.0 M040-1 removed the old 1..5 cap);
+    bootstrap_mode None or bundled|legacy, keep_warm_ttl 0 (OFF, the
+    default) or 60..900. Every boundary is pinned: the values just
+    inside and just outside each range, plus bool / non-int /
+    wrong-case rejections (the adapter is stricter than the
+    controller's int()/lower() coercions by design — a wrong-typed
+    value is refused at 0 CU, never coerced into a live run).
     """
 
     def _spec_file(self, tmp: Path) -> Path:
@@ -174,20 +179,28 @@ class AuthorizationExtendedParamsTest(unittest.TestCase):
         return args[args.index(flag) + 1]
 
     def test_allocation_rounds_boundaries_accepted_and_mapped(self):
-        for rounds in (1, 5):
+        for rounds in (1, 5, 100):
+            args = self._args(allocation_rounds=rounds)
+            self.assertEqual(
+                self._flag_value(args, "--allocation-rounds"), str(rounds))
+
+    def test_allocation_rounds_unlimited_accepted_and_mapped(self):
+        # v0.4.0 M040-1: 0 and the exact string "unlimited" both mean
+        # continuous queueing (the old 1..5 cap is gone).
+        for rounds in (0, "unlimited"):
             args = self._args(allocation_rounds=rounds)
             self.assertEqual(
                 self._flag_value(args, "--allocation-rounds"), str(rounds))
 
     def test_allocation_rounds_out_of_range_rejected(self):
-        for rounds in (0, 6, -1):
+        for rounds in (-1,):
             with self.assertRaises(ValueError, msg=f"rounds={rounds}"):
                 Authorization(
                     production_task_id=FAKE_TASK_ID,
                     allocation_rounds=rounds)
 
     def test_allocation_rounds_rejects_bool_and_non_int(self):
-        for rounds in (True, False, "3", 2.5, [3]):
+        for rounds in (True, False, "3", "Unlimited", "UNLIMITED", 2.5, [3]):
             with self.assertRaises(ValueError, msg=f"rounds={rounds!r}"):
                 Authorization(
                     production_task_id=FAKE_TASK_ID,
@@ -253,6 +266,57 @@ class AuthorizationExtendedParamsTest(unittest.TestCase):
             self._flag_value(args, "--bootstrap-mode"), "legacy")
         self.assertEqual(
             self._flag_value(args, "--keep-warm-ttl"), "300")
+
+    def test_queue_params_map_together(self):
+        # v0.4.0 M040-1: queue_timeout_hours (including 0 = unbounded),
+        # queue_deadline_utc and wave_cooldown_sec map explicitly.
+        args = self._args(queue_timeout_hours=48,
+                          queue_deadline_utc="2026-12-08T00:00:00Z",
+                          wave_cooldown_sec=900)
+        self.assertEqual(
+            self._flag_value(args, "--queue-timeout-hours"), "48")
+        self.assertEqual(
+            self._flag_value(args, "--queue-deadline-utc"),
+            "2026-12-08T00:00:00Z")
+        self.assertEqual(
+            self._flag_value(args, "--wave-cooldown-sec"), "900")
+
+    def test_queue_timeout_zero_maps_explicit_unbounded(self):
+        args = self._args(queue_timeout_hours=0)
+        self.assertEqual(
+            self._flag_value(args, "--queue-timeout-hours"), "0")
+
+    def test_queue_params_none_omit_flags(self):
+        args = self._args()
+        self.assertNotIn("--queue-timeout-hours", args)
+        self.assertNotIn("--queue-deadline-utc", args)
+        self.assertNotIn("--wave-cooldown-sec", args)
+
+    def test_queue_timeout_hours_rejected(self):
+        for bad in (-1, -0.5, "48", True, float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"timeout={bad!r}"):
+                Authorization(
+                    production_task_id=FAKE_TASK_ID,
+                    queue_timeout_hours=bad)
+
+    def test_queue_deadline_utc_rejected(self):
+        for bad in ("not-a-date", "2026-12-08 00:00:00",
+                    "2026-13-08T00:00:00Z", 123, True):
+            with self.assertRaises(ValueError, msg=f"deadline={bad!r}"):
+                Authorization(
+                    production_task_id=FAKE_TASK_ID,
+                    queue_deadline_utc=bad)
+
+    def test_wave_cooldown_sec_boundaries(self):
+        for sec in (60, 600, 3600):
+            args = self._args(wave_cooldown_sec=sec)
+            self.assertEqual(
+                self._flag_value(args, "--wave-cooldown-sec"), str(sec))
+        for bad in (59, 3601, 0, "600", 600.0, True):
+            with self.assertRaises(ValueError, msg=f"cooldown={bad!r}"):
+                Authorization(
+                    production_task_id=FAKE_TASK_ID,
+                    wave_cooldown_sec=bad)
 
 
 class BudgetConstantsTest(unittest.TestCase):

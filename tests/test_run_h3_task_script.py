@@ -58,9 +58,38 @@ class ScriptGateTest(unittest.TestCase):
         r = self._run("--confirm-live", "--production-task-id", "t-1",
                       "--task-spec", "config/task_spec.example.json",
                       "--run-id", "h3-20261114T000000Z-abcdef",
-                      "--deliver", "--max-task-attempts", "4")
+                      "--deliver", "--max-task-attempts", "11")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("must be 1, 2 or 3", r.stderr)
+        self.assertIn("must be 1..10", r.stderr)
+
+    def test_queue_flags_without_deliver_or_auto_recover_refuse(self):
+        for flag, value in (("--queue-timeout-hours", "48"),
+                            ("--queue-deadline-utc", "2026-12-07T00:00:00Z"),
+                            ("--wave-cooldown-sec", "900")):
+            r = self._run("--confirm-live", "--production-task-id", "t-1",
+                          "--task-spec", "config/task_spec.example.json",
+                          "--run-id", "h3-20261114T000000Z-abcdef",
+                          flag, value)
+            self.assertEqual(r.returncode, 2, flag)
+            self.assertIn("needs --deliver or --auto-recover", r.stderr)
+
+    def test_queue_timeout_hours_invalid_refuses(self):
+        for bad in ("abc", "-1"):
+            r = self._run("--confirm-live", "--production-task-id", "t-1",
+                          "--task-spec", "config/task_spec.example.json",
+                          "--run-id", "h3-20261114T000000Z-abcdef",
+                          "--deliver", "--queue-timeout-hours", bad)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("--queue-timeout-hours must be 0 or a positive number", r.stderr)
+
+    def test_wave_cooldown_out_of_range_refuses(self):
+        for bad in ("59", "3601", "abc"):
+            r = self._run("--confirm-live", "--production-task-id", "t-1",
+                          "--task-spec", "config/task_spec.example.json",
+                          "--run-id", "h3-20261114T000000Z-abcdef",
+                          "--deliver", "--wave-cooldown-sec", bad)
+            self.assertEqual(r.returncode, 2, bad)
+            self.assertIn("--wave-cooldown-sec must be 60..3600", r.stderr)
 
     def test_deliver_and_auto_recover_conflict_refuses(self):
         r = self._run("--confirm-live", "--production-task-id", "t-1",
@@ -168,6 +197,36 @@ class ScriptResolutionTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("h3_controller.py run --execute", r.stdout)
         self.assertIn("--auto-recover", r.stdout)
+
+    def test_deliver_forwards_max_attempts_10_and_queue_flags(self):
+        # v0.4.0 M040-1: 10 is legal now, and the queue flags plus
+        # unlimited allocation rounds forward to the controller.
+        root = self._layout([".venv-colab-cli"])
+        r = self._run(root, "--confirm-live", "--production-task-id",
+                      "task-0071", "--task-spec",
+                      "config/task_spec.example.json", "--deliver",
+                      "--max-task-attempts", "10",
+                      "--queue-timeout-hours", "48",
+                      "--queue-deadline-utc", "2026-12-08T00:00:00Z",
+                      "--wave-cooldown-sec", "900",
+                      "--allocation-rounds", "unlimited")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("h3_controller.py deliver --execute", r.stdout)
+        self.assertIn("--max-task-attempts 10", r.stdout)
+        self.assertIn("--queue-timeout-hours 48", r.stdout)
+        self.assertIn("--queue-deadline-utc 2026-12-08T00:00:00Z", r.stdout)
+        self.assertIn("--wave-cooldown-sec 900", r.stdout)
+        self.assertIn("--allocation-rounds unlimited", r.stdout)
+
+    def test_allocation_rounds_zero_and_large_forward(self):
+        root = self._layout([".venv-colab-cli"])
+        for rounds in ("0", "100"):
+            r = self._run(root, "--confirm-live", "--production-task-id",
+                          "task-0071", "--task-spec",
+                          "config/task_spec.example.json", "--deliver",
+                          "--allocation-rounds", rounds)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(f"--allocation-rounds {rounds}", r.stdout)
 
 
 class WrapperTest(unittest.TestCase):

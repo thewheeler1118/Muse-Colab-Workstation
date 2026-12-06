@@ -128,9 +128,22 @@ class ResolveAllocationRoundsTest(unittest.TestCase):
             hc.resolve_allocation_rounds(self._ns(action="run", allocation_rounds=5)), 5)
         self.assertEqual(
             hc.resolve_allocation_rounds(self._ns(action="deliver", allocation_rounds=1)), 1)
+        # v0.4.0 M040-1: no upper bound anymore — any positive N works.
+        self.assertEqual(
+            hc.resolve_allocation_rounds(self._ns(action="run", allocation_rounds=100)), 100)
+
+    def test_zero_and_unlimited_mean_unlimited(self):
+        # v0.4.0 M040-1: 0 and "unlimited" both resolve to None
+        # (continuous queueing, bounded by the queue deadline).
+        self.assertIsNone(
+            hc.resolve_allocation_rounds(self._ns(action="run", allocation_rounds=0)))
+        self.assertIsNone(
+            hc.resolve_allocation_rounds(self._ns(action="run", allocation_rounds="unlimited")))
+        self.assertIsNone(
+            hc.resolve_allocation_rounds(self._ns(action="run", allocation_rounds="UNLIMITED")))
 
     def test_out_of_range_rejected(self):
-        for bad in (0, 6, -1, "abc"):
+        for bad in (-1, "abc", 2.5, True):
             with self.assertRaises(ValueError):
                 hc.resolve_allocation_rounds(self._ns(action="run", allocation_rounds=bad))
 

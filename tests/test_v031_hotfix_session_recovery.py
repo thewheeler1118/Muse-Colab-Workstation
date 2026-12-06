@@ -127,6 +127,11 @@ class _RecoveryBase(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         self.addCleanup(self.h.close)
         self.h.unpatch(hc, "_register_gpu_lease")
+        # The real post-allocation deadline finalisation too: it is the
+        # lease-side proof a GPU was obtained, which _attempts_used
+        # reads (2026-12-05 rule change). The harness stubs it to a
+        # no-op, which would leave every lease unfinalised.
+        self.h.unpatch(hc, "_update_gpu_lease_deadline")
         # The real lease-stop confirmation (local tmp registry only);
         # the harness stubs it to a no-op.
         self.h.unpatch(hc, "_confirm_gpu_lease_stopped")
@@ -136,6 +141,7 @@ class _RecoveryBase(unittest.TestCase):
         h2 = self.h.restart()
         self.h = h2
         self.h.unpatch(hc, "_register_gpu_lease")
+        self.h.unpatch(hc, "_update_gpu_lease_deadline")
         self.h.unpatch(hc, "_confirm_gpu_lease_stopped")
         return h2
 
@@ -231,16 +237,18 @@ class PreRegistrationTest(_RecoveryBase):
         self.assertIn("simulated manifest disk failure",
                       m.get("last_error") or "")
         # The attempt was registered BEFORE the gate, so it is traceable
-        # even though no GPU exists.
+        # even though no GPU exists — but it counts zero: no GPU was
+        # ever obtained (2026-12-05 rule change).
         self.assertEqual(len(self.registry.list_leases()), 1)
         self.assertEqual(len(h.managed_sessions()), 1)
-        self.assertEqual(hc._attempts_used(TASK), 1)
+        self.assertEqual(hc._attempts_used(TASK), 0)
 
     def test_orphan_allocating_record_resolves_on_reconcile(self):
         # T03b: the failed run's handler already resolved the
         # never-created session (lease + managed record marked stopped),
         # so a later reconcile finds nothing allocating and nothing
-        # blocks a fresh allocation. The attempt still counts.
+        # blocks a fresh allocation. The attempt counts zero: no GPU
+        # was ever obtained.
         h = self.h
         with mock.patch.object(
                 hc, "_manifest_update_strict",
@@ -256,7 +264,7 @@ class PreRegistrationTest(_RecoveryBase):
                                        path=h2.state_path)
         self.assertEqual(res.get("failed_allocations"), [])
         self.assertEqual(res.get("managed_active_sessions"), [])
-        self.assertEqual(hc._attempts_used(TASK), 1)
+        self.assertEqual(hc._attempts_used(TASK), 0)
 
 
 class CrashRecoveryTest(_RecoveryBase):
@@ -265,7 +273,8 @@ class CrashRecoveryTest(_RecoveryBase):
 
     def test_crash_after_preregistration_before_new(self):
         # T04: records exist, `new` never ran. Resume must close the run
-        # as FAILED (no video anywhere) and count the attempt.
+        # as FAILED (no video anywhere) and count nothing: no GPU was
+        # ever obtained.
         h = self.h
         h.construct_manifest("TASK_AUTHORIZED")
         sid = self._preamble("G4")
@@ -281,7 +290,7 @@ class CrashRecoveryTest(_RecoveryBase):
         m = h2.manifest()
         self.assertEqual(m["task_state"], "FAILED")
         self.assertEqual(m["session_id"], sid)
-        self.assertEqual(hc._attempts_used(TASK), 1)
+        self.assertEqual(hc._attempts_used(TASK), 0)
         self.assertEqual(self._new_calls(h2), [])
 
     def test_crash_during_new_leaves_no_untraceable_session(self):
@@ -308,7 +317,7 @@ class CrashRecoveryTest(_RecoveryBase):
             self.registry.list_leases()[0]["session_id"], sid)
         self.assertEqual(
             h2.managed_sessions()[0]["session_id"], sid)
-        self.assertEqual(hc._attempts_used(TASK), 1)
+        self.assertEqual(hc._attempts_used(TASK), 0)
 
     def test_cli_success_then_crash_before_manifest_update_recovers_live(self):
         # T06: `new` returned success but the process died before the
@@ -368,7 +377,8 @@ class SessionlessResumeTest(_RecoveryBase):
         # T08: the real E2E shape — two failed G4 allocations plus an
         # A100 interrupted mid-allocation. Every candidate must be
         # identified by live query (3 queries, not first-or-last), the
-        # run must close FAILED, and one run must count as one attempt.
+        # run must close FAILED, and the run counts zero: no candidate
+        # ever obtained a GPU.
         h = self.h
         sids = self._sessionless_state(["G4", "G4", "A100_HIGH_MEM"])
         h.query_plan = [SessionState.STOPPED] * 3
@@ -380,7 +390,7 @@ class SessionlessResumeTest(_RecoveryBase):
         self.assertIn("nothing recoverable", res["reason"])
         self.assertEqual(h.query_idx, 3)
         self.assertEqual(h.manifest()["task_state"], "FAILED")
-        self.assertEqual(hc._attempts_used(TASK), 1)
+        self.assertEqual(hc._attempts_used(TASK), 0)
         self.assertEqual(self._new_calls(), [])
         # No blind stop: the sessions were already STOPPED, so no CLI
         # stop is issued for them.
@@ -433,14 +443,17 @@ class SessionlessResumeTest(_RecoveryBase):
 
     def test_all_stopped_no_video_closes_then_new_attempt_runs(self):
         # T11: all candidates STOPPED, no video anywhere. The interrupted
-        # run closes FAILED (audited), and deliver may then start a fresh
-        # attempt under the gates — one new GPU, attempt 2/2. Full
-        # completion of the second attempt is NOT asserted here: the
-        # harness's job-probe and download fakes are hard-coded to the
-        # first run id (the second attempt's own completion path is the
-        # baseline chain, covered by BaselineChainTest). What this test
-        # proves is the recovery contract: close, then a new attempt
-        # starts instead of blocking or double-counting.
+        # run closes FAILED (audited) and counts zero (no GPU was ever
+        # obtained), so deliver may then start fresh attempts under the
+        # gates — two new attempts, the call's 2-attempt budget; both
+        # obtain GPUs in the harness (mocked `new` succeeds) and both
+        # count, so the budget is used up. Full completion of the new
+        # attempts is NOT asserted here: the harness's job-probe and
+        # download fakes are hard-coded to the first run id (a new
+        # attempt's own completion path is the baseline chain, covered
+        # by BaselineChainTest). What this test proves is the recovery
+        # contract: close, then new attempts start instead of blocking
+        # or double-counting.
         h = self.h
         self._sessionless_state(["G4", "G4", "A100_HIGH_MEM"])
         h.query_plan = [SessionState.STOPPED]
@@ -457,12 +470,24 @@ class SessionlessResumeTest(_RecoveryBase):
         self.assertIn("new_attempt", steps)
         self.assertNotIn(result["outcome"],
                          ("blocked_live_session", "resume_refused"))
-        self.assertEqual(len(self._new_calls()), 1)
+        self.assertEqual(len(self._new_calls()), 2)
         self.assertEqual(hc._attempts_used(TASK), 2)
-        # The recovery never resets the task ledger.
-        self.assertEqual((h.root / "model_cache"
-                          / f"h3_production_budget_{TASK}.json").read_bytes(),
-                         ledger_before)
+        # The recovery never resets the task ledger: the budget fields
+        # are identical apart from the v0.4.0 M040-1 annotations — the
+        # queue cutoff (queue_deadline_utc) and the in-flight session
+        # cutoff (session_deadline_utc, written when the new attempts
+        # obtained their GPUs) — plus the updated_at_utc stamp.
+        ledger_after = json.loads(
+            (h.root / "model_cache"
+             / f"h3_production_budget_{TASK}.json").read_text(encoding="utf-8"))
+        ledger_before_doc = json.loads(ledger_before.decode("utf-8"))
+        self.assertIsInstance(ledger_after.get("queue_deadline_utc"), str)
+        self.assertIsInstance(ledger_after.get("session_deadline_utc"), str)
+        for doc in (ledger_before_doc, ledger_after):
+            doc.pop("queue_deadline_utc", None)
+            doc.pop("session_deadline_utc", None)
+            doc.pop("updated_at_utc", None)
+        self.assertEqual(ledger_after, ledger_before_doc)
 
     def test_all_stopped_with_drive_archive_recovers_without_gpu(self):
         # T12: all candidates STOPPED and a Drive archive exists. The
@@ -556,27 +581,35 @@ class SessionlessResumeTest(_RecoveryBase):
         self.assertEqual(h.manifest().get("session_id") or "", "")
         self.assertEqual(self._new_calls(), [])
         self.assertEqual(h.stop_cli_sessions, [])
-        # The foreign lease is still allocation evidence for this task's
-        # run: attempt counting never undercounts an uncertain state.
-        self.assertEqual(hc._attempts_used(TASK), 1)
-        self.assertEqual(hc._attempts_used("other-task"), 1)
+        # The foreign lease is only a pre-registration: no GPU was ever
+        # obtained for either task, so neither counts (2026-12-05 rule
+        # change). Traceability is unaffected — the leases are still
+        # recorded and still refuse a foreign claim.
+        self.assertEqual(hc._attempts_used(TASK), 0)
+        self.assertEqual(hc._attempts_used("other-task"), 0)
         self.assertEqual(h.stop_cli_sessions, [])
 
 
 class AttemptCountingTest(_RecoveryBase):
-    """T15: _attempts_used must count verified allocation evidence from
-    the manifest OR the lease registry — never undercounting a run whose
-    manifest lost its session id, never triple-counting one run's
-    G4 -> G4 -> A100 rounds."""
+    """T15: _attempts_used counts only runs that actually obtained a GPU
+    — a manifest stage at or beyond GPU_ALLOCATED, or a lease finalised
+    post-allocation — never undercounting a run whose manifest lost its
+    session id, never counting a run that only pre-registered, and never
+    triple-counting one run's G4 -> G4 -> A100 rounds (2026-12-05 rule
+    change: a 0-GPU抢卡 failure is not a real GPU execution attempt)."""
 
     def test_two_runs_both_allocated_count_two(self):
         # The real E2E shape: run 1 has its session id in the manifest,
-        # run 2 allocated but its manifest is empty. Both count.
+        # run 2 allocated but its manifest is empty. Both count: run 1
+        # by its manifest stage, run 2 by its finalised lease (the
+        # post-allocation deadline update is the lease-side proof the
+        # session really existed).
         run1, run2 = "h3-v031-run1", "h3-v031-run2"
         rm.create_run_manifest(self.h.root, TASK, run1, variant="A",
                                budget={})
         rm.update_run(self.h.root, run1, task_state="GPU_ALLOCATED",
-                      session_id="muse-h3-run1", session_state="ACTIVE")
+                      session_id="muse-h3-run1", session_state="ACTIVE",
+                      last_verified_stage="GPU_ALLOCATED")
         rm.create_run_manifest(self.h.root, TASK, run2, variant="A",
                                budget={})
         sid2 = hc.allocate_managed_session("A100_HIGH_MEM", run2)
@@ -584,9 +617,13 @@ class AttemptCountingTest(_RecoveryBase):
                            production_task_id=TASK, status="allocating")
         hc._register_gpu_lease(sid2, "A100_HIGH_MEM", run2, TASK,
                                DEADLINE, 25.0)
+        hc._update_gpu_lease_deadline(sid2, DEADLINE)
         self.assertEqual(hc._attempts_used(TASK), 2)
 
     def test_one_run_three_allocations_counts_one(self):
+        # Three pre-registrations alone count zero; the one round that
+        # actually allocated (the last, A100) finalises its lease, so
+        # the one run counts once.
         rm.create_run_manifest(self.h.root, TASK, RUN_ID, variant="A",
                                budget={})
         for gpu in ("G4", "G4", "A100_HIGH_MEM"):
@@ -594,6 +631,7 @@ class AttemptCountingTest(_RecoveryBase):
             hwd.record_session(sid, gpu, RUN_ID, DEADLINE,
                                production_task_id=TASK, status="allocating")
             hc._register_gpu_lease(sid, gpu, RUN_ID, TASK, DEADLINE, 25.0)
+        hc._update_gpu_lease_deadline(sid, DEADLINE)
         self.assertEqual(hc._attempts_used(TASK), 1)
 
     def test_no_gpu_request_counts_zero(self):
@@ -610,9 +648,11 @@ class AttemptCountingTest(_RecoveryBase):
 
 
 class DeliverGateTest(_RecoveryBase):
-    """T16-T18: the existing deliver gates (deadline, budget incl.
-    unbilled reserve, code-version) still refuse a new GPU — the
-    sessionless resume path must not become a way around them."""
+    """T16-T18: the deliver gates still refuse a new GPU — the
+    sessionless resume path must not become a way around them. (T16
+    changed in v0.4.0 M040-1, REQ-02: the task deadline no longer
+    refuses a queued task — only the budget and code-version gates
+    remain as refusals here.)"""
 
     def _failed_run(self):
         rm.create_run_manifest(self.h.root, TASK, RUN_ID, variant="A",
@@ -621,13 +661,21 @@ class DeliverGateTest(_RecoveryBase):
                       session_state="STOPPED",
                       last_error="RuntimeError: earlier attempt failed")
 
-    def test_deadline_expired_refuses_new_gpu(self):
+    def test_expired_task_deadline_no_longer_refuses_queue(self):
+        # v0.4.0 M040-1 (REQ-02): an expired task (metric) deadline
+        # does not refuse a queued task — queueing is bounded by the
+        # queue deadline and the budget. The deliver loop therefore
+        # starts new attempts (both obtain GPUs in the harness and
+        # then fail transiently, so the persistent cap exhausts),
+        # instead of returning deadline_passed with zero new calls.
         self._failed_run()
         _write_ledger(self.h.root, deadline=_past_iso())
         result = hc.deliver_task(_deliver_args(self.h.root))
         self.assertFalse(result["delivered"])
-        self.assertEqual(result["outcome"], "deadline_passed")
-        self.assertEqual(self._new_calls(), [])
+        self.assertNotEqual(result["outcome"], "deadline_passed")
+        self.assertEqual(result["outcome"], "attempts_exhausted")
+        self.assertEqual(len(self._new_calls()), 2)
+        self.assertEqual(hc._attempts_used(TASK), 2)
 
     def test_insufficient_budget_incl_reserve_refuses_new_gpu(self):
         self._failed_run()

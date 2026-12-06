@@ -1,5 +1,53 @@
 # CHANGELOG
 
+## v0.4.0 — Unreleased (TASK-RELEASE-V040, in progress)
+
+### M040-1 — Separated attempt counting + persistent queue engine (REQ-01/02/11/13)
+
+- Absorbed the production 2026-12-05 counting hotfix verbatim
+  (`_stage_reached_gpu`; `_attempts_used` counts only runs whose
+  manifest stage reached `GPU_ALLOCATED` or whose lease was finalised
+  post-allocation; per-call `started_this_call` second gate; warm +
+  cold post-allocation `last_verified_stage="GPU_ALLOCATED"` writes
+  and the matching test updates).
+- Three counts, kept apart: `allocation_attempts_0cu` (lease probes
+  that never got a billable machine), `gpu_execution_attempts`
+  (runs that obtained a GPU — `_attempts_used`), and
+  `invocation_attempts` (attempts started by one deliver call). Every
+  deliver verdict reports all three plus `queue_deadline_utc`. A
+  warm-pool claim whose handover failed before the local watchdog
+  became ready (`WARM_HANDOVER_FAILED` audit event) counts zero as a
+  GPU execution; a cold run failing at watchdog startup still counts
+  one (its GPU was obtained and billed).
+- `--max-task-attempts` legal range widened 1..3 → 1..10 (default 2)
+  in the controller, `run_h3_task.sh`, and the Muse adapter.
+- `--allocation-rounds` takes 1..N, 0, or `unlimited` (the old
+  `MAX_ALLOCATION_ROUNDS = 5` hard cap is removed); unlimited rounds
+  require a queue bound.
+- New queue parameters on `deliver` / `--auto-recover` (controller,
+  `run_h3_task.sh`, Muse adapter): `--queue-timeout-hours` (any
+  positive number; 0 = unbounded, deliver default 24.0),
+  `--queue-deadline-utc` (combines with the timeout — earlier wins;
+  a past deadline is refused), `--wave-cooldown-sec` (60..3600,
+  default 600, ±15% jitter).
+- Queueing is bounded by the queue deadline and the 30 CU budget
+  only: the task (metric) deadline and the 2700 s new-attempt margin
+  no longer refuse a queued task, and the in-run allocation backoff
+  aborts on the queue deadline instead. The single-session 14400 s
+  lifetime cap still bounds a run once it holds a GPU.
+- Queue state is durable: per-wave results append to
+  `model_cache/h3_queue_metrics_<task>.jsonl`, current state lives in
+  `model_cache/h3_queue_state_<task>.json` (atomic write), and the
+  ledger records `queue_deadline_utc` and `session_deadline_utc` as
+  separate fields. Re-entering the same command with the same
+  production task id resumes the queue (stored deadline inherited
+  when no explicit queue flag is given); the per-task `TaskLock`
+  (flock, released on holder death) already handles restart residue,
+  so no new lock mechanism was needed.
+- No budget / safety-constant changes: 30 CU/task, 25 CU/session,
+  0.75 CU cleanup reserve, 14400 s cap, TaskLock, tri-state shutdown,
+  and the v0.3.1 P0-B strict session pre-registration are unchanged.
+
 ## v0.3.2 — Delivery Correctness, De-identification & G4 Fast Fallback (TASK-RELEASE-V032, Issue #21)
 
 Release status: `V032_RELEASE_PUBLISHED` / `OFFLINE_VERIFIED`
