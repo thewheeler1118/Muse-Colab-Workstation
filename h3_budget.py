@@ -160,6 +160,98 @@ ALLOCATION_BACKOFF_BASE_SEC = (15.0, 45.0, 90.0)
 ALLOCATION_BACKOFF_JITTER = 0.20
 
 
+def extract_http_status(text: str) -> int | None:
+    """First HTTP status code in `text` ("HTTP 403", "status 403",
+    "403 Forbidden"). None when the text carries no status."""
+    m = re.search(r"(?:http|status)[\s:]*(\d{3})\b", text or "", re.I)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"\b(401|403|404|411|412|429|502|503|504)\b", text or "")
+    return int(m.group(1)) if m else None
+
+
+# Structured allocation-failure classification (v0.4.0 M040-3,
+# REQ-04). The DUAL run's four AUTH_FATAL verdicts were unprovable:
+# the classifier only ever saw a 500-char truncation of the CLI
+# error text. Callers now pass the full structured failure record
+# (see h3_controller._allocation_failure_record) and classify on its
+# fields — HTTP status first, then exit code, endpoint and GPU model,
+# with the truncated-text substrings only as a fallback. The
+# text-only classify_allocation_error() below stays as the legacy
+# entry point for its existing callers and tests.
+def classify_allocation_failure(failure: dict) -> str:
+    """Classify a structured allocation failure.
+
+    `failure` keys: http_status (int | None), returncode (int | None),
+    endpoint (str, e.g. "/tun/m/assign"), gpu_model (str), stdout /
+    stderr (full desensitised CLI output), error (str).
+    Returns AUTH_FATAL / QUOTA_EXCEEDED / CAPACITY_TRANSIENT /
+    TRANSPORT_TRANSIENT / UNKNOWN_FATAL.
+
+    A 401/403 still classifies AUTH_FATAL here — the transient-vs-
+    fatal discrimination (token refresh + live credential probe) is
+    a separate step in the controller (_probe_credentials_after_auth_
+    error), because only a live probe can tell a proxy 403 from a
+    dead credential. Never classify on a truncated substring alone:
+    an http_status, when present, outranks the text.
+    """
+    failure = failure or {}
+    status = failure.get("http_status")
+    if status is None:
+        status = extract_http_status(
+            (failure.get("stderr") or "") + "\n" + (failure.get("stdout") or "")
+            + "\n" + (failure.get("error") or ""))
+    text = ((failure.get("stderr") or "") + "\n"
+            + (failure.get("stdout") or "") + "\n"
+            + (failure.get("error") or "")).lower()
+    if status in (401, 403) or any(
+            x in text for x in ("invalid credentials", "unauthorized",
+                                "permission denied", "forbidden")):
+        return "AUTH_FATAL"
+    if status in (503, 429, 502, 504, 412) or any(
+            x in text for x in (
+                "quota exceeded", "usage limit", "compute units exhausted",
+                "insufficient cu", "billing disabled", "quota")):
+        # Quota markers outrank a bare 503 only when the text says
+        # quota; a 503/429/502/504/412 with no quota marker is
+        # capacity. The status check above already returned for a
+        # bare capacity status, so reaching here with a quota marker
+        # means quota.
+        if any(x in text for x in (
+                "quota exceeded", "usage limit", "compute units exhausted",
+                "insufficient cu", "billing disabled")):
+            return "QUOTA_EXCEEDED"
+        return "CAPACITY_TRANSIENT"
+    if any(
+            x in text
+            for x in (
+                "http 503", "status 503", "503", "service unavailable",
+                "unavailable", "http 429", "status 429", "429",
+                "http 502", "status 502", "502",
+                "http 504", "status 504", "504",
+                "http 412", "status 412", "allocation refused",
+                "precondition failed", "capacity", "resource exhausted",
+                "no available", "not available", "no backend", "stockout",
+                "too many assignments",
+            )
+    ):
+        return "CAPACITY_TRANSIENT"
+    if any(
+            x in text
+            for x in (
+                "proxyerror", "remotedisconnected", "incompleteread",
+                "chunkedencodingerror", "connection broken",
+                "connection aborted", "max retries exceeded", "ssl eof",
+                "ssleof", "ssl", "tls", "length required",
+                "http 411", "status 411", "read timed out", "timed out",
+                "timeout", "connection reset", "connectionerror",
+                "connection refused",
+            )
+    ):
+        return "TRANSPORT_TRANSIENT"
+    return "UNKNOWN_FATAL"
+
+
 def classify_allocation_error(message: str) -> str:
     """Classify a Colab GPU allocation error into a deterministic action class.
 
@@ -240,15 +332,21 @@ def compute_backoff_delay(round_idx: int, *, jitter_fn=None) -> float:
     return round(max(0.0, base * factor), 3)
 
 
-def initial_session_wall_seconds(max_rate_cu_h: float) -> int:
+def initial_session_wall_seconds(max_rate_cu_h: float,
+                                 per_session_budget_cu: float | None = None) -> int:
     """Conservative wall-time ceiling at allocation time, when the live rate
     is not yet known: the per-session cap minus the cleanup reserve, at the
     GPU's maximum allowed rate. After the GPU probe the controller replaces
     the watchdog deadline with the budget-derived value from
-    allowed_runtime_seconds() using the actual live rate."""
+    allowed_runtime_seconds() using the actual live rate.
+
+    `per_session_budget_cu` is the task's authorised per-session cap
+    (None means the 25.00 default)."""
     if max_rate_cu_h is None or float(max_rate_cu_h) <= 0:
         raise RuntimeError("GPU max rate missing; cannot set session wall time")
-    seconds = int((PER_SESSION_BUDGET_CU - CLEANUP_RESERVE_CU) / float(max_rate_cu_h) * 3600)
+    cap = PER_SESSION_BUDGET_CU if per_session_budget_cu is None \
+        else float(per_session_budget_cu)
+    seconds = int((cap - CLEANUP_RESERVE_CU) / float(max_rate_cu_h) * 3600)
     return max(300, min(seconds, MAX_SESSION_SECONDS))
 
 
@@ -355,21 +453,35 @@ def _atomic_write_json(path: Path, data: dict) -> None:
 def _validate_ledger(data: dict) -> dict:
     if data.get("schema_version") != 1:
         raise RuntimeError("Invalid budget ledger schema_version")
-    if float(data.get("project_budget_cu", -1)) != PROJECT_BUDGET_CU:
-        raise RuntimeError(f"Budget ledger project cap is not {PROJECT_BUDGET_CU:.2f} CU")
-    if float(data.get("per_session_budget_cu", -1)) != PER_SESSION_BUDGET_CU:
-        raise RuntimeError(f"Budget ledger per-session cap is not {PER_SESSION_BUDGET_CU:.2f} CU")
+    # v0.4.0 M040-3: the caps are the LEDGER's own authorised values,
+    # not the 30.00/25.00 defaults. A ledger created under an explicit
+    # user authorisation (e.g. 40.00/20.00) validates against its own
+    # record; the defaults (PROJECT_BUDGET_CU / PER_SESSION_BUDGET_CU)
+    # still apply to every new task unless the user authorises
+    # otherwise. The hard stop and the spent cap are derived from the
+    # ledger's own project cap, never from the default constant.
+    project = float(data.get("project_budget_cu", -1))
+    if project <= 0:
+        raise RuntimeError(
+            "Budget ledger project cap must be positive (CU); "
+            f"got {data.get('project_budget_cu')!r}")
+    per_session = float(data.get("per_session_budget_cu", -1))
+    if per_session <= 0 or per_session > project:
+        raise RuntimeError(
+            "Budget ledger per-session cap must be positive and no larger "
+            f"than the project cap ({project:.2f} CU); "
+            f"got {data.get('per_session_budget_cu')!r}")
     if data.get("initial_balance_cu") is None or data.get("hard_stop_balance_cu") is None:
         raise RuntimeError("Budget ledger missing baseline/hard-stop")
-    if abs(float(data["initial_balance_cu"]) - float(data["hard_stop_balance_cu"]) - PROJECT_BUDGET_CU) > 0.001:
-        raise RuntimeError(f"Budget ledger hard-stop is not baseline minus {PROJECT_BUDGET_CU:.0f} CU")
+    if abs(float(data["initial_balance_cu"]) - float(data["hard_stop_balance_cu"]) - project) > 0.001:
+        raise RuntimeError(f"Budget ledger hard-stop is not baseline minus {project:.2f} CU")
     reserve = float(data.get("prior_task_unbilled_reserve_cu", 0.0))
     if reserve < 0:
         raise RuntimeError("Budget ledger prior-task unbilled reserve is negative")
     if "effective_hard_stop_balance_cu" in data:
         if abs(float(data["effective_hard_stop_balance_cu"]) - effective_hard_stop_cu(data)) > 0.001:
             raise RuntimeError("Budget ledger effective hard-stop is not hard-stop plus prior reserve")
-    if float(data.get("max_observed_spent_cu", 0)) < 0 or float(data["max_observed_spent_cu"]) > PROJECT_BUDGET_CU + 0.001:
+    if float(data.get("max_observed_spent_cu", 0)) < 0 or float(data["max_observed_spent_cu"]) > project + 0.001:
         raise RuntimeError("Budget ledger max_observed_spent_cu out of range")
     if data.get("deadline_utc") is not None:
         # TASK-006 P1-C: the task deadline (metric F) must be a
@@ -400,7 +512,9 @@ def parse_task_deadline(value: str | None) -> str | None:
 def load_or_create_budget_ledger(path: Path, live_balance_cu: float, run_id: str,
                                  prior_unbilled_reserve_cu: float = 0.0,
                                  authorize_new_task: bool = False,
-                                 deadline_utc: str | None = None) -> dict:
+                                 deadline_utc: str | None = None,
+                                 project_budget_cu: float | None = None,
+                                 per_session_budget_cu: float | None = None) -> dict:
     """Establish the baseline exactly once per production task. An existing
     ledger is never reset, even for a new run_id or a new variant.
     `prior_unbilled_reserve_cu` is the previous task's unbilled estimate,
@@ -408,18 +522,43 @@ def load_or_create_budget_ledger(path: Path, live_balance_cu: float, run_id: str
     the effective hard stop (see effective_hard_stop_cu).
 
     A missing ledger is created ONLY when authorize_new_task is true:
-    a new task id on its own never grants a fresh 30 CU budget (TASK-002
+    a new task id on its own never grants a fresh budget (TASK-002
     §5.2). The authorization is recorded on the created ledger.
+
+    v0.4.0 M040-3: `project_budget_cu` / `per_session_budget_cu`
+    are the explicitly authorised caps for this task (None means the
+    30.00/25.00 defaults). A custom authorisation is recorded on the
+    created ledger, and re-entering an existing ledger with different
+    caps refuses: the caps must always match the ledger's own
+    authorised record.
     """
+    project = PROJECT_BUDGET_CU if project_budget_cu is None else float(project_budget_cu)
+    per_session = PER_SESSION_BUDGET_CU if per_session_budget_cu is None else float(per_session_budget_cu)
+    if project <= 0 or per_session <= 0 or per_session > project:
+        raise RuntimeError(
+            f"Authorised budgets must be positive with per-session <= project; "
+            f"got project {project:.2f} CU, per-session {per_session:.2f} CU")
     path = Path(path)
     if not path.exists() and not authorize_new_task:
         task_id = path.stem.replace("h3_production_budget_", "", 1)
         raise RuntimeError(
             f"NEW_TASK_REQUIRES_AUTHORIZATION: no ledger for task {task_id!r}; "
-            "a new 30 CU task needs explicit user authorization (--authorize-new-task). "
+            f"a new {project:.2f} CU task needs explicit user authorization (--authorize-new-task). "
             "Refusing to grant a fresh budget silently.")
     if path.exists():
         data = _validate_ledger(json.loads(path.read_text(encoding="utf-8")))
+        # v0.4.0 M040-3: the caller's caps must match the ledger's own
+        # authorised record — a default 30.00/25.00 re-entry into a
+        # 40.00/20.00 ledger (or vice versa) refuses instead of
+        # silently re-baselining the task's budget.
+        if abs(float(data["project_budget_cu"]) - project) > 0.001:
+            raise RuntimeError(
+                f"Budget mismatch: ledger authorises {data['project_budget_cu']:.2f} CU/project, "
+                f"got {project:.2f} CU; pass the ledger's authorised budgets explicitly")
+        if abs(float(data["per_session_budget_cu"]) - per_session) > 0.001:
+            raise RuntimeError(
+                f"Budget mismatch: ledger authorises {data['per_session_budget_cu']:.2f} CU/session, "
+                f"got {per_session:.2f} CU; pass the ledger's authorised budgets explicitly")
         # Balance must not have increased (top-up / meter reset needs
         # independent reconciliation, never a silent re-baseline).
         if float(live_balance_cu) > float(data["initial_balance_cu"]) + 0.02:
@@ -444,12 +583,12 @@ def load_or_create_budget_ledger(path: Path, live_balance_cu: float, run_id: str
         data["_ledger_path"] = str(path)
         _atomic_write_json(path, {k: v for k, v in data.items() if not k.startswith("_")})
         return data
-    hard_stop = round(float(live_balance_cu) - PROJECT_BUDGET_CU, 2)
+    hard_stop = round(float(live_balance_cu) - project, 2)
     data = {
         "schema_version": 1,
         "production_task_id": Path(path).stem.replace("h3_production_budget_", "", 1),
-        "project_budget_cu": PROJECT_BUDGET_CU,
-        "per_session_budget_cu": PER_SESSION_BUDGET_CU,
+        "project_budget_cu": project,
+        "per_session_budget_cu": per_session,
         "authorized": True,
         "authorization": "user-explicit --authorize-new-task",
         "authorized_at_utc": _utc_now(),
@@ -492,7 +631,10 @@ def reconcile_budget(ledger: dict, live_balance_cu: float, path: Path | None = N
 
 
 def remaining_project_cu(ledger: dict) -> float:
-    return max(0.0, PROJECT_BUDGET_CU - float(ledger.get("max_observed_spent_cu", 0.0)))
+    """CU left of this task's own authorised project cap (the ledger's
+    recorded project_budget_cu, default 30.00)."""
+    cap = float(ledger.get("project_budget_cu") or PROJECT_BUDGET_CU)
+    return max(0.0, cap - float(ledger.get("max_observed_spent_cu", 0.0)))
 
 
 def allowed_runtime_seconds(
@@ -505,10 +647,11 @@ def allowed_runtime_seconds(
     """Conservative wall time for one session, including setup/mount/copy/
     inference/download/cleanup. Raises BLOCKED-style RuntimeError if unsafe.
 
-    The value is derived dynamically from the live rate, the 25 CU
-    per-session cap and the cleanup reserve (usable CU / rate), bounded
-    above only by the explicit MAX_SESSION_SECONDS safety ceiling — there
-    is no fixed 3600 s cutoff anymore (user amendment 2026-11-11).
+    The value is derived dynamically from the live rate, the ledger's
+    own per-session cap (default 25 CU) and the cleanup reserve
+    (usable CU / rate), bounded above only by the explicit
+    MAX_SESSION_SECONDS safety ceiling — there is no fixed 3600 s
+    cutoff anymore (user amendment 2026-11-11).
 
     `unbilled_cu` is the estimated spend of the already-running session that
     the posted balance has not caught up with (see estimate_unbilled_cu).
@@ -521,7 +664,8 @@ def allowed_runtime_seconds(
     if live_balance_cu is None:
         raise RuntimeError("Live CU balance missing; release GPU")
     remaining_project = remaining_project_cu(ledger)
-    remaining_session = max(0.0, PER_SESSION_BUDGET_CU - float(session_spent_cu))
+    per_session_cap = float(ledger.get("per_session_budget_cu") or PER_SESSION_BUDGET_CU)
+    remaining_session = max(0.0, per_session_cap - float(session_spent_cu))
     live_headroom = effective_balance_cu(live_balance_cu, unbilled_cu) - effective_hard_stop_cu(ledger)
     available = min(remaining_project, remaining_session, live_headroom)
     usable = available - CLEANUP_RESERVE_CU

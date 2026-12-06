@@ -10,7 +10,9 @@ is archived read-only and never written again.
 
 Historical constants HIST_REMAIN=11.45 / HARD_STOP=153.82 are audit history
 only and are NEVER used as a budget gate in this file. The live gate is
-h3_budget.py: PROJECT_BUDGET_CU=30.0, PER_SESSION_BUDGET_CU=25.0.
+h3_budget.py: PROJECT_BUDGET_CU=30.0, PER_SESSION_BUDGET_CU=25.0 (the
+defaults; an explicitly authorised task may carry other caps on its own
+ledger, v0.4.0 M040-3).
 """
 from __future__ import annotations
 
@@ -46,9 +48,11 @@ from h3_budget import (
     allocation_command,
     choose_gpu_candidate,
     classify_allocation_error,
+    classify_allocation_failure,
     compute_backoff_delay,
     estimate_unbilled_cu,
     effective_balance_cu,
+    extract_http_status,
     is_capacity_failure,
     is_transient_transport_error,
     load_or_create_budget_ledger,
@@ -892,8 +896,155 @@ def run_cli(cmd, timeout=90, check=True):
     p = subprocess.run(args, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout, check=False, env=env)
     result = {"args": cmd, "returncode": p.returncode, "stdout": redact_sensitive_text(p.stdout), "stderr": redact_sensitive_text(p.stderr)}
     if check and p.returncode != 0:
-        raise RuntimeError("CLI failed: " + str(cmd) + "\n" + result["stderr"][-1400:])
+        err = RuntimeError("CLI failed: " + str(cmd) + "\n" + result["stderr"][-1400:])
+        # v0.4.0 M040-3 (REQ-04): the FULL desensitised CLI output rides
+        # with the failure, so the allocation loop can preserve it as
+        # evidence instead of classifying on a 500-char truncation.
+        err._cli_result = result  # noqa: SLF001 - intentional evidence carrier
+        raise err
     return result
+
+
+def _allocation_failure_record(error, *, gpu_model, endpoint="/tun/m/assign",
+                               command=None, started_at=None) -> dict:
+    """Structured, desensitised allocation-failure record (v0.4.0
+    M040-3, REQ-04).
+
+    Combines the full CLI result attached to the exception by run_cli
+    (stdout/stderr already redacted there — never raw) with the
+    structured fields the classifier needs: HTTP status (extracted
+    from the full text, not a truncation), exit code, endpoint and
+    GPU model. Falls back to the exception text alone when the caller
+    did not go through run_cli (mocked CLI in tests, or a library
+    error). The record answers "which endpoint, which status, why
+    this classification" for every allocation failure."""
+    result = getattr(error, "_cli_result", None) or {}
+    stdout = result.get("stdout", "") or ""
+    stderr = result.get("stderr", "") or ""
+    text = (stderr + "\n" + stdout + "\n" + str(error))
+    return {
+        "error": str(error),
+        "http_status": extract_http_status(text),
+        "returncode": result.get("returncode"),
+        "endpoint": endpoint,
+        "gpu_model": gpu_model,
+        "command": list(command) if command else None,
+        "stdout": stdout,
+        "stderr": stderr,
+        "elapsed_sec": (round(time.monotonic() - started_at, 3)
+                        if started_at is not None else None),
+    }
+
+
+def _record_allocation_failure(run_id, session, gpu_model, round_idx,
+                               failure: dict, err_class: str) -> None:
+    """Persist full desensitised allocation-failure evidence (REQ-04):
+    one JSON line in runs/<run_id>/allocation_failures.jsonl (the full
+    stdout/stderr, returncode, GPU, endpoint, HTTP status, elapsed
+    time) plus the structured allocation_failed audit event. The audit
+    event truncates stdout/stderr to 4000 chars each (with a flag when
+    truncated); the run-dir file keeps them whole. Best effort —
+    evidence must never break the run."""
+    entry = {"ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+             "run_id": run_id, "session": session, "gpu": gpu_model,
+             "round": round_idx, "error_class": err_class, **failure}
+    try:
+        run_dir = RUNS / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        with (run_dir / "allocation_failures.jsonl").open("a") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001 - evidence, not a gate
+        pass
+    try:
+        event = {"event": "allocation_failed", "session": session,
+                 "gpu": gpu_model, "run_id": run_id, "round": round_idx,
+                 "error_class": err_class,
+                 "http_status": failure.get("http_status"),
+                 "returncode": failure.get("returncode"),
+                 "endpoint": failure.get("endpoint"),
+                 "elapsed_sec": failure.get("elapsed_sec"),
+                 "error": str(failure.get("error") or "")[:500]}
+        for key in ("stdout", "stderr"):
+            text = failure.get(key) or ""
+            event[key] = text[:4000]
+            event[key + "_truncated"] = len(text) > 4000
+        record(event)
+    except Exception:  # noqa: BLE001 - evidence, not a gate
+        pass
+    try:
+        from h3_run_manifest import record_audit_event
+
+        record_audit_event(ROOT, run_id, "allocation_failed", {
+            "session": session, "gpu": gpu_model, "round": round_idx,
+            "error_class": err_class, "http_status": failure.get("http_status"),
+            "returncode": failure.get("returncode"),
+            "endpoint": failure.get("endpoint"),
+            "elapsed_sec": failure.get("elapsed_sec"),
+            "error": str(failure.get("error") or "")[:300]})
+    except Exception:  # noqa: BLE001 - evidence, not a gate
+        pass
+
+
+def _probe_credentials_after_auth_error() -> dict:
+    """Force a token refresh and probe the live credential once, after
+    a suspected 401/403 from `colab new` (v0.4.0 M040-3, REQ-04).
+
+    Returns {"verdict": "valid"|"invalid"|"unverified", "detail": str,
+    "refreshed": bool}:
+    - "valid": the refresh succeeded AND read_live_usage() returned a
+      live balance — the credential works, so the 401/403 was a proxy
+      transient / edge token race (AUTH_TRANSIENT, back off and keep
+      grabbing cards).
+    - "invalid": the refresh (or the probe) failed with explicit
+      credential evidence (invalid_grant / persistent 401) — the
+      credential is confirmed dead (AUTH_FATAL, fail fast).
+    - "unverified": the probe itself could not run, or failed without
+      credential evidence (no ADC, network error, ...) — fail closed
+      as AUTH_FATAL; a credential that cannot be proven valid is
+      never treated as valid.
+    The whoami cache is invalidated after a successful refresh, so
+    the next account check re-resolves against the fresh token.
+    Never raises; never logs token material.
+    """
+    try:
+        import h3_drive_token
+
+        refreshed = h3_drive_token.ensure_token_freshness(min_remaining_sec=900)
+    except Exception as e:  # noqa: BLE001 - probe outcome, not a crash
+        text = str(e).lower()
+        if any(m in text for m in ("invalid_grant", "invalid credentials",
+                                   "expired", "reauth")):
+            return {"verdict": "invalid",
+                    "detail": f"token refresh failed with credential evidence: {e}"[:300],
+                    "refreshed": False}
+        return {"verdict": "unverified",
+                "detail": f"token refresh probe failed: {type(e).__name__}: {e}"[:300],
+                "refreshed": False}
+    try:
+        from drive_depot import invalidate_cli_email_cache
+
+        invalidate_cli_email_cache()
+    except Exception:  # noqa: BLE001 - cache is best-effort
+        pass
+    try:
+        live = read_live_usage(_COLAB_AUTH)
+    except Exception as e:  # noqa: BLE001 - probe outcome, not a crash
+        text = str(e).lower()
+        if any(m in text for m in ("401", "403", "invalid_grant",
+                                   "invalid credentials", "unauthorized")):
+            return {"verdict": "invalid",
+                    "detail": f"live usage probe still 401/403 after refresh: {e}"[:300],
+                    "refreshed": bool((refreshed or {}).get("refreshed"))}
+        return {"verdict": "unverified",
+                "detail": f"live usage probe failed: {type(e).__name__}: {e}"[:300],
+                "refreshed": bool((refreshed or {}).get("refreshed"))}
+    if live.get("balance") is None:
+        return {"verdict": "unverified",
+                "detail": "live usage probe returned no balance",
+                "refreshed": bool((refreshed or {}).get("refreshed"))}
+    return {"verdict": "valid",
+            "detail": "token refreshed; live usage probe returned a balance",
+            "refreshed": bool((refreshed or {}).get("refreshed"))}
 
 
 def mount_drive_interactive(session: str, timeout: float = 300, run_id: str = "", timeline_path=None) -> dict:
@@ -1181,14 +1332,54 @@ def ensure_no_foreign_sessions(pre):
 
 def initialize_project_budget(run_id: str, prior_unbilled_reserve_cu: float = PRIOR_TASK_UNBILLED_RESERVE_CU,
                               authorize_new_task: bool = False,
-                              deadline_utc: str | None = None) -> dict:
+                              deadline_utc: str | None = None,
+                              project_budget_cu: float | None = None,
+                              per_session_budget_cu: float | None = None) -> dict:
     live = read_live_usage(_COLAB_AUTH)
     if live.get("balance") is None:
         raise RuntimeError("Cannot parse CU balance; abort")
     return load_or_create_budget_ledger(LEDGER_PATH, live["balance"], run_id,
                                         prior_unbilled_reserve_cu=prior_unbilled_reserve_cu,
                                         authorize_new_task=authorize_new_task,
-                                        deadline_utc=deadline_utc)
+                                        deadline_utc=deadline_utc,
+                                        project_budget_cu=project_budget_cu,
+                                        per_session_budget_cu=per_session_budget_cu)
+
+
+def _validate_task_budgets(args, ledger: dict | None = None) -> tuple[float, float]:
+    """Authorised task budgets (v0.4.0 M040-3).
+
+    The 30.00 CU project / 25.00 CU per-session defaults still apply
+    unless the user explicitly authorises other caps
+    (--project-budget-cu / --per-session-budget-cu). The caps must be
+    positive with per-session <= project, and — when a ledger already
+    exists for the task — must match that ledger's own authorised
+    record. A mismatch refuses instead of silently re-baselining the
+    task's budget. Returns (project_cu, per_session_cu)."""
+    try:
+        project = float(getattr(args, "project_budget_cu", PROJECT_BUDGET_CU))
+        per_session = float(getattr(args, "per_session_budget_cu", PER_SESSION_BUDGET_CU))
+    except (TypeError, ValueError):
+        raise RuntimeError("project/per-session budget must be numbers (CU)") from None
+    if project <= 0 or per_session <= 0 or per_session > project:
+        raise RuntimeError(
+            f"Authorised budgets must be positive with per-session <= project; "
+            f"got project {project:.2f} CU, per-session {per_session:.2f} CU "
+            f"(defaults {PROJECT_BUDGET_CU:.2f}/{PER_SESSION_BUDGET_CU:.2f} CU)")
+    if isinstance(ledger, dict) and ledger:
+        if ledger.get("project_budget_cu") is not None \
+                and abs(float(ledger["project_budget_cu"]) - project) > 0.001:
+            raise RuntimeError(
+                f"Budget mismatch: task ledger authorises "
+                f"{float(ledger['project_budget_cu']):.2f} CU/project, got "
+                f"{project:.2f} CU; pass the ledger's authorised budgets explicitly")
+        if ledger.get("per_session_budget_cu") is not None \
+                and abs(float(ledger["per_session_budget_cu"]) - per_session) > 0.001:
+            raise RuntimeError(
+                f"Budget mismatch: task ledger authorises "
+                f"{float(ledger['per_session_budget_cu']):.2f} CU/session, got "
+                f"{per_session:.2f} CU; pass the ledger's authorised budgets explicitly")
+    return project, per_session
 
 
 def probe_actual_gpu(session: str, choice_key: str) -> dict:
@@ -1253,12 +1444,16 @@ def preflight(args) -> dict:
     """
     checks = {}
     spec = resolve_optional_spec(args)
+    drive_source = getattr(args, "drive_source", "download")
 
-    def check(name, fn):
+    def check(name, fn, blocking=True):
+        # v0.4.0 M040-3: blocking=False records a non-blocking
+        # diagnostic — visible in the result, never a preflight
+        # failure. Only mount-path gates use it (see below).
         try:
-            checks[name] = {"pass": True, "detail": fn()}
+            checks[name] = {"pass": True, "detail": fn(), "blocking": blocking}
         except Exception as e:  # noqa: BLE001 - preflight must record, not hide
-            checks[name] = {"pass": False, "detail": str(e)[:500]}
+            checks[name] = {"pass": False, "detail": str(e)[:500], "blocking": blocking}
 
     # 1. source files + existing tests (files exist; full unittest is run by the caller before preflight)
     def _sources():
@@ -1301,7 +1496,18 @@ def preflight(args) -> dict:
             and checks.get("adc_valid", {}).get("detail") == "adc ok"
         ):
             return {"refreshed": False, "remaining_sec": 900, "expires_at_utc": "stubbed"}
-        return fn(min_remaining_sec=900)
+        result = fn(min_remaining_sec=900)
+        # v0.4.0 M040-3 (REQ-03): a credential refresh invalidates
+        # the cached whoami account — the next account check
+        # re-resolves against the fresh token.
+        if isinstance(result, dict) and result.get("refreshed"):
+            try:
+                from drive_depot import invalidate_cli_email_cache
+
+                invalidate_cli_email_cache()
+            except Exception:  # noqa: BLE001 - cache is best-effort
+                pass
+        return result
 
     check("token_freshness", _token_freshness)
     # 2-4. same account + Drive READY (live)
@@ -1421,7 +1627,15 @@ def preflight(args) -> dict:
             raise RuntimeError("Colab CLI drivemount timeout patch missing: remote drive.mount would use the 120s default; reinstall the patch before GPU")
         return "colab_cli automation.py injects drive.mount(..., timeout_ms=600000), local ceiling 660s"
 
-    check("cli_drivemount_timeout_patch", _cli_drivemount_patch)
+    # v0.4.0 M040-3: the drivemount timeout patch and PTY capability
+    # are /dev/tty + interactive-mount gates. The default
+    # non-interactive download path never mounts and never needs a
+    # TTY (TASK-006 P0-B), so in download mode a missing patch / PTY
+    # is a non-blocking diagnostic, not a preflight failure; in mount
+    # mode both still block, as before.
+    _download_mode = drive_source == "download"
+    check("cli_drivemount_timeout_patch", _cli_drivemount_patch,
+          blocking=not _download_mode)
 
     def _environment_contract():
         # TASK-005 §6 (Issue #29): the full environment gate — CLI
@@ -1446,7 +1660,7 @@ def preflight(args) -> dict:
             raise RuntimeError("PTY capability failed")
         return "script PTY + /dev/tty ok"
 
-    check("pty_capability", _pty)
+    check("pty_capability", _pty, blocking=not _download_mode)
 
     def _budget():
         live = read_live_usage(_COLAB_AUTH)
@@ -1495,16 +1709,27 @@ def preflight(args) -> dict:
     def _policy():
         if args.gpu_policy != "G4_THEN_A100_HIGHMEM":
             raise RuntimeError("gpu-policy must be G4_THEN_A100_HIGHMEM")
-        if float(args.project_budget_cu) != PROJECT_BUDGET_CU:
-            raise RuntimeError(f"project-budget-cu must be {PROJECT_BUDGET_CU:.0f}")
-        if float(args.per_session_budget_cu) != PER_SESSION_BUDGET_CU:
-            raise RuntimeError(f"per-session-budget-cu must be {PER_SESSION_BUDGET_CU:.0f}")
-        return f"G4_THEN_A100_HIGHMEM, {PROJECT_BUDGET_CU:.0f} CU project, {PER_SESSION_BUDGET_CU:.0f} CU per session"
+        # v0.4.0 M040-3: budgets are the explicitly authorised caps
+        # (defaults 30.00/25.00 CU); they must match the task ledger's
+        # own authorised record when one already exists.
+        ledger = None
+        try:
+            task_id = getattr(args, "production_task_id", "") or ""
+            if task_id:
+                ledger = _read_task_ledger(task_id)
+        except Exception:  # noqa: BLE001 - no ledger is not a policy failure
+            ledger = None
+        project_cu, per_session_cu = _validate_task_budgets(args, ledger)
+        return (f"G4_THEN_A100_HIGHMEM, {project_cu:.2f} CU project, "
+                f"{per_session_cu:.2f} CU per session")
 
     check("gpu_policy_and_budget", _policy)
 
-    failed = [k for k, v in checks.items() if not v["pass"]]
-    result = {"run_id": args.run_id, "checks": checks, "passed": not failed, "failed": failed}
+    failed = [k for k, v in checks.items() if not v["pass"] and v.get("blocking", True)]
+    non_blocking_failed = [k for k, v in checks.items()
+                           if not v["pass"] and not v.get("blocking", True)]
+    result = {"run_id": args.run_id, "checks": checks, "passed": not failed, "failed": failed,
+              "non_blocking_failed": non_blocking_failed}
     if spec is not None:
         result["task_spec"] = {
             "task_id": spec.task_id, "output_prefix": spec.output_prefix,
@@ -1691,7 +1916,19 @@ def _existing_delivery_evidence(variant: str, run_id: str, video_info: dict,
                                  reused_via: str) -> dict:
     """Delivery evidence for a server-verified file that already exists:
     same shape as a fresh upload, plus reuse markers so callers and
-    tests can tell no new upload happened."""
+    tests can tell no new upload happened.
+
+    v0.4.0 M040-3 (REQ-10): `reused_existing` does NOT mean a previous
+    run's video was reused. It means THIS run's own already-uploaded
+    file (recorded in the manifest — the upload succeeded but the
+    client never got the receipt, or the worker already uploaded it)
+    was server-verified and reused instead of uploading again. The
+    inference in this run is fresh. `reused_prior_run` is False here
+    and is only ever True when a genuinely earlier run's completed
+    video is reused (no such path exists in the current code);
+    `worker_upload_verified` records that this run's worker-side
+    upload was server-verified. `reuse_note` says the same in plain
+    language so a delivery report needs no follow-up question."""
     return {
         "variant": variant, "run_id": run_id,
         "local_video_validated": True,
@@ -1704,6 +1941,12 @@ def _existing_delivery_evidence(variant: str, run_id: str, video_info: dict,
         "state": "DELIVERY_COMPLETED",
         "reused_existing": True,
         "reused_via": reused_via,
+        "worker_upload_verified": True,
+        "reused_prior_run": False,
+        "reuse_note": ("Same-run delivery: this run's own already-uploaded "
+                       "file was server-verified and reused instead of "
+                       "uploading again. The inference in this run is "
+                       "fresh; no earlier run's video was reused."),
     }
 
 
@@ -2098,6 +2341,54 @@ def _manifest_update_strict(run_id: str, **kwargs) -> None:
             raise RuntimeError(
                 f"manifest session id did not land for run {run_id}: "
                 f"wrote {session_id!r}, read back {landed!r}")
+
+
+# Delivery states at or after the worker's remote upload: a local
+# TEMPORARY / COMPLETE_LOCAL write against one of these is a stale
+# double-writer write-back (REQ-09).
+_DELIVERY_AT_LEAST_REMOTE_VERIFIED = (
+    "REMOTE_UPLOAD_VERIFIED", "DURABLE_UPLOAD_STARTED",
+    "DURABLE_UPLOAD_VERIFIED", "DELIVERED")
+
+
+def _manifest_update_delivery_state(run_id: str, **kwargs) -> bool:
+    """_manifest_update with a forward-only delivery_state write
+    (v0.4.0 M040-3, REQ-09).
+
+    Callers pass the same kwargs as _manifest_update, with the
+    intended delivery_state inside artifacts. When the manifest is
+    already at REMOTE_UPLOAD_VERIFIED or later and the requested
+    state is the local TEMPORARY / COMPLETE_LOCAL, the
+    delivery_state write is dropped (the other kwargs — task_state,
+    local hashes — still apply) and a
+    delivery_state_stale_write_skipped event is recorded. The DUAL
+    run's worker/controller double-writer therefore no longer
+    produces a backward write at all; the manifest's own guard
+    (DELIVERY_STATE_STALE_WRITE warning) stays as the last line of
+    defence for any other writer. Returns True when the
+    delivery_state was written (or was not requested), False when it
+    was skipped."""
+    artifacts = kwargs.get("artifacts") or {}
+    new_state = artifacts.get("delivery_state")
+    if new_state in ("TEMPORARY", "COMPLETE_LOCAL"):
+        try:
+            from h3_run_manifest import load_run_manifest
+
+            current = ((load_run_manifest(ROOT, run_id) or {}).get("artifacts")
+                       or {}).get("delivery_state")
+        except Exception:  # noqa: BLE001 - unreadable manifest: fall through
+            current = None
+        if current in _DELIVERY_AT_LEAST_REMOTE_VERIFIED:
+            record({"event": "delivery_state_stale_write_skipped",
+                    "run_id": run_id,
+                    "current_delivery_state": current,
+                    "skipped_delivery_state": new_state})
+            remaining = {k: v for k, v in artifacts.items()
+                         if k != "delivery_state"}
+            _manifest_update(run_id, **{**kwargs, "artifacts": remaining})
+            return False
+    _manifest_update(run_id, **kwargs)
+    return True
 
 
 def _current_source_commit() -> str:
@@ -2783,7 +3074,7 @@ def recover_from_drive_archive(
     # the bytes, not just the Drive id.
     restored_trusted = _record_trusted_output(run_id, dest_path, info)
 
-    _manifest_update(
+    _manifest_update_delivery_state(
         run_id,
         task_state="VIDEO_VALIDATED",
         last_verified_stage="VIDEO_VALIDATED",
@@ -2972,7 +3263,10 @@ def _resume_finish(args, manifest: dict, worker_state: dict) -> dict:
             info = None  # re-download below; a stale local file is never trusted
     if info is None:
         info = download_and_validate_variant(session_id, variant, run_id, spec)
-    _manifest_update(run_id, task_state="VIDEO_VALIDATED",
+    # v0.4.0 M040-3 (REQ-09): same stale-write skip as the live tail
+    # — a worker upload already on record must not be written back
+    # to COMPLETE_LOCAL here.
+    _manifest_update_delivery_state(run_id, task_state="VIDEO_VALIDATED",
                      last_verified_stage="VIDEO_VALIDATED",
                      artifacts={"local_sha256": info["sha256"],
                                 "local_frames": info["frame_count"],
@@ -3087,9 +3381,19 @@ def _resume_bootstrap(args, manifest: dict) -> dict:
     ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
     live = _inspect_live(run_id)
     if live["rate"] is None or live["rate"] <= 0:
-        return {"resumed": False, "run_id": run_id,
-                "reason": "live CU/hr rate unreadable; cannot bound a resumed bootstrap"}
-    budget_sec = allowed_runtime_seconds(live["rate"], live["cu_balance"], ledger)
+        # v0.4.0 M040-3: same billing-table lag as the post-allocation
+        # probe — rate 0/None right after allocation is normal, not a
+        # reason to refuse the resume. Budget at the conservative
+        # ceiling (14.0 CU/h); later polls read the real rate.
+        effective_rate = float(getattr(args, "max_rate_cu_h", 14.0))
+        record({"event": "live_rate_lagging", "run_id": run_id,
+                "live_rate": live["rate"],
+                "fallback_rate_cu_h": effective_rate,
+                "detail": "billing table not yet ticked; budgeting a resumed "
+                          "bootstrap at the GPU rate ceiling"})
+    else:
+        effective_rate = float(live["rate"])
+    budget_sec = allowed_runtime_seconds(effective_rate, live["cu_balance"], ledger)
     budget_sec = min(budget_sec, getattr(args, "max_wall_sec", MAX_SESSION_SECONDS))
     if budget_sec < 300:
         return {"resumed": False, "run_id": run_id,
@@ -3108,7 +3412,7 @@ def _resume_bootstrap(args, manifest: dict) -> dict:
         args._ref_image_1_path = refs["ref_image_1"]
         args._ref_image_2_path = refs["ref_image_2"]
     start = time.monotonic()
-    boot = _run_bootstrap(args, session_id, run_dir, budget_sec, live["rate"], start)
+    boot = _run_bootstrap(args, session_id, run_dir, budget_sec, effective_rate, start)
     launch = launch_worker(session_id, bundled=bool(boot.get("bundled")))
     record({"event": "worker_launched", "variant": variant, "session": session_id, "launch": launch})
     _manifest_update(run_id, bootstrap={
@@ -3545,10 +3849,18 @@ def _resume_run_inner(args) -> dict:
     # then finish the run the same way.
     live = _inspect_live(run_id)
     if live["rate"] is None or live["rate"] <= 0:
-        return {"resumed": False, "run_id": run_id,
-                "reason": "live CU/hr rate unreadable; cannot bound a resumed poll loop",
-                "view": view}
-    budget_sec = allowed_runtime_seconds(live["rate"], live["cu_balance"], ledger)
+        # v0.4.0 M040-3: same billing-table lag as the post-allocation
+        # probe — budget at the conservative ceiling (14.0 CU/h)
+        # instead of refusing the resume.
+        effective_rate = float(getattr(args, "max_rate_cu_h", 14.0))
+        record({"event": "live_rate_lagging", "run_id": run_id,
+                "live_rate": live["rate"],
+                "fallback_rate_cu_h": effective_rate,
+                "detail": "billing table not yet ticked; budgeting a resumed "
+                          "poll loop at the GPU rate ceiling"})
+    else:
+        effective_rate = float(live["rate"])
+    budget_sec = allowed_runtime_seconds(effective_rate, live["cu_balance"], ledger)
     budget_sec = min(budget_sec, getattr(args, "max_wall_sec", MAX_SESSION_SECONDS))
     if budget_sec < 300:
         return {"resumed": False, "run_id": run_id,
@@ -4104,6 +4416,57 @@ WAVE_COOLDOWN_MAX_SEC = 3600
 WAVE_COOLDOWN_JITTER = 0.15
 QUEUE_GUARD_ITERATIONS = 100000
 QUEUE_STATE_SCHEMA_VERSION = 1
+# v0.4.0 M040-3: no-progress guard for the deliver loops. The
+# iteration-count guard above cannot tell a legitimately long queue
+# (waves sleeping 600 s apart for 24 h) from a tight spin, so the
+# PRIMARY guard is progress: each loop iteration must advance the
+# observable state (a new attempt started, a wave advanced, an
+# invocation counted, or a run/batch manifest state changed).
+# DELIVER_NO_PROGRESS_LIMIT consecutive iterations with an identical
+# fingerprint trip the guard. QUEUE_GUARD_ITERATIONS stays only as
+# an absolute backstop behind it — the loop can never be unbounded.
+DELIVER_NO_PROGRESS_LIMIT = 3
+
+
+class _NoProgressGuard:
+    """Trips when `limit` consecutive observations show no progress.
+
+    `observe(fingerprint)` returns True the moment the streak of
+    identical fingerprints reaches the limit; any different
+    fingerprint resets the streak. The fingerprint is whatever the
+    caller treats as observable progress (see
+    _deliver_progress_fingerprint / _batch_progress_fingerprint)."""
+
+    def __init__(self, limit: int = DELIVER_NO_PROGRESS_LIMIT):
+        self.limit = max(1, int(limit))
+        self._last = None
+        self.streak = 0
+
+    def observe(self, fingerprint) -> bool:
+        if fingerprint == self._last:
+            self.streak += 1
+        else:
+            self._last = fingerprint
+            self.streak = 0
+        return self.streak >= self.limit
+
+
+def resolve_restore_local(args) -> bool:
+    """Whether --deliver self-heals a missing local MP4 from Drive
+    (v0.4.0 M040-3).
+
+    Default ON in execute mode (--execute, the real deliver run): a
+    TASK_COMPLETED run whose local copy is missing is pulled back
+    from its Drive archive (0 GPU / 0 CU, hash-checked and fully
+    validated before it lands). --no-restore-local turns it off, and
+    a non-execute (probe) invocation stays read-only unless
+    --restore-local is passed explicitly. Precedence:
+    --no-restore-local > --restore-local > execute-mode default."""
+    if getattr(args, "no_restore_local", False):
+        return False
+    if getattr(args, "restore_local", False):
+        return True
+    return bool(getattr(args, "execute", False))
 # v0.3.0 M1: elastic backoff rounds for GPU allocation. A deliver /
 # --auto-recover run retries capacity failures across rounds (default 3);
 # a raw single run does not (default 1). --allocation-rounds overrides
@@ -4703,15 +5066,23 @@ def _read_task_ledger(task_id: str) -> dict | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _provisional_ledger(live_balance_cu: float) -> dict:
+def _provisional_ledger(live_balance_cu: float,
+                        project_budget_cu: float | None = None,
+                        per_session_budget_cu: float | None = None) -> dict:
     """Ledger-shaped dict for a task with no ledger file yet: the
     creation-time baseline is the live balance right now, exactly as
     load_or_create_budget_ledger would record it. Used only for the
-    deliver budget gate; never written to disk."""
+    deliver budget gate; never written to disk.
+
+    The caps are the task's authorised budgets (None means the
+    30.00/25.00 defaults)."""
+    project = PROJECT_BUDGET_CU if project_budget_cu is None else float(project_budget_cu)
+    per_session = PER_SESSION_BUDGET_CU if per_session_budget_cu is None else float(per_session_budget_cu)
     return {
-        "project_budget_cu": PROJECT_BUDGET_CU,
+        "project_budget_cu": project,
+        "per_session_budget_cu": per_session,
         "max_observed_spent_cu": 0.0,
-        "hard_stop_balance_cu": round(float(live_balance_cu) - PROJECT_BUDGET_CU, 2),
+        "hard_stop_balance_cu": round(float(live_balance_cu) - project, 2),
         "prior_task_unbilled_reserve_cu": PRIOR_TASK_UNBILLED_RESERVE_CU,
     }
 
@@ -5035,6 +5406,15 @@ def _verify_completed_delivery(manifest: dict, restore_local: bool = False,
             "state": "DELIVERY_COMPLETED",
             "reused_existing": True,
             "reused_via": "task_completed_manifest",
+            # v0.4.0 M040-3 (REQ-10): this is the SAME run's own
+            # recorded delivery re-verified server-side, not a prior
+            # run's video. See _existing_delivery_evidence.
+            "worker_upload_verified": True,
+            "reused_prior_run": False,
+            "reuse_note": ("Same-run delivery: this run's recorded Drive "
+                           "file was re-verified server-side. The "
+                           "inference in this run is fresh; no earlier "
+                           "run's video was reused."),
         }
     if not restore_local:
         return "unverifiable", (
@@ -5058,6 +5438,14 @@ def _verify_completed_delivery(manifest: dict, restore_local: bool = False,
             "reused_existing": True,
             "reused_via": "task_completed_manifest",
             "restored_from_drive": True,
+            # v0.4.0 M040-3 (REQ-10): same-run delivery, restored from
+            # this run's own Drive archive — not a prior run's video.
+            "worker_upload_verified": True,
+            "reused_prior_run": False,
+            "reuse_note": ("Same-run delivery: the local copy was restored "
+                           "from this run's own Drive archive and fully "
+                           "validated. The inference in this run is fresh; "
+                           "no earlier run's video was reused."),
         }
     return status, payload
 
@@ -5234,6 +5622,37 @@ def _promote_batch_completed(batch_id: str, specs: list[TaskSpec]) -> list[str]:
     return promoted
 
 
+def _deliver_progress_fingerprint(task_id, started_this_call, wave,
+                                  invocations_total):
+    """Observable deliver-loop progress (v0.4.0 M040-3): attempts
+    started in this call, wave number, cumulative invocations, and
+    every run manifest's (run_id, task_state, session_state). Two
+    iterations with an identical fingerprint did nothing observable —
+    the _NoProgressGuard trips on a streak of them."""
+    try:
+        states = tuple(sorted(
+            (str(m.get("run_id")), str(m.get("task_state")),
+             str(m.get("session_state")))
+            for m in _task_runs(ROOT, task_id)))
+    except Exception:  # noqa: BLE001 - unreadable manifests are no progress
+        states = ()
+    return (started_this_call, wave, invocations_total, states)
+
+
+def _batch_progress_fingerprint(batch_id, started_this_call, wave):
+    """Observable batch-deliver-loop progress (v0.4.0 M040-3):
+    attempts started in this call, wave number, and every spec's
+    batch status. Same trip rule as _deliver_progress_fingerprint."""
+    try:
+        state = _load_batch_state(batch_id) or {}
+        statuses = tuple(sorted(
+            (str(e.get("task_id")), str(e.get("status")))
+            for e in (state.get("specs") or [])))
+    except Exception:  # noqa: BLE001 - unreadable state is no progress
+        statuses = ()
+    return (started_this_call, wave, statuses)
+
+
 def _deliver_batch(args, specs: list[TaskSpec], max_attempts: int,
                    queue_deadline: str | None, queue_timeout,
                    wave_cooldown: int) -> dict:
@@ -5348,7 +5767,9 @@ def _deliver_batch(args, specs: list[TaskSpec], max_attempts: int,
     # "lost" means the delivery is gone — the spec is re-run; an
     # unverifiable delivery (e.g. a transient Drive error) fails
     # that spec without burning a GPU on it or blocking its siblings.
-    restore_local = bool(getattr(args, "restore_local", False))
+    # v0.4.0 M040-3: execute mode restores a missing local MP4 by
+    # default (resolve_restore_local); --no-restore-local disables it.
+    restore_local = resolve_restore_local(args)
     for spec in specs:
         entry = statuses.get(spec.task_id) or {}
         if entry.get("status") in _BATCH_DONE_STATUSES:
@@ -5399,11 +5820,19 @@ def _deliver_batch(args, specs: list[TaskSpec], max_attempts: int,
             "queue_deadline_utc": queue_deadline, "wave": wave,
             "specs": [s.task_id for s in specs]})
     guard = 0
+    no_progress = _NoProgressGuard()
     while True:
         guard += 1
         if guard > QUEUE_GUARD_ITERATIONS:
             return _batch_verdict(False, "loop_guard",
                                   "batch deliver loop exceeded its iteration guard; refusing to continue")
+        if no_progress.observe(_batch_progress_fingerprint(
+                batch_id, started_this_call, wave)):
+            return _batch_verdict(
+                False, "loop_guard",
+                f"batch deliver loop made no observable progress for "
+                f"{DELIVER_NO_PROGRESS_LIMIT} consecutive iterations "
+                f"(no new attempt, wave or batch status change); refusing to continue")
         state = _load_batch_state(batch_id) or _new_batch_state(batch_id, specs)
         statuses = _batch_state_statuses(state)
         pending = [s for s in specs
@@ -5475,7 +5904,10 @@ def _deliver_batch(args, specs: list[TaskSpec], max_attempts: int,
             rate = float(getattr(args, "max_rate_cu_h", 14.0))
         ledger = _read_task_ledger(spec.task_id)
         if ledger is None:
-            ledger = _provisional_ledger(live["cu_balance"])
+            ledger = _provisional_ledger(
+                live["cu_balance"],
+                getattr(args, "project_budget_cu", None),
+                getattr(args, "per_session_budget_cu", None))
         try:
             wall = allowed_runtime_seconds(rate, live["cu_balance"], ledger)
         except Exception as e:  # noqa: BLE001 - BLOCKED / insufficient CU
@@ -5640,6 +6072,11 @@ def deliver_task(args) -> dict:
                               queue_timeout, wave_cooldown)
     steps: list[dict] = []
     guard = 0
+    # v0.4.0 M040-3: the no-progress guard is the primary loop guard
+    # (see _NoProgressGuard): the iteration-count guard below is only
+    # an absolute backstop. A legitimate queue runs many waves; a
+    # tight spin shows the same fingerprint three times in a row.
+    no_progress = _NoProgressGuard()
     # Attempts started by THIS deliver call. The persistent count
     # (_attempts_used) only moves when a run actually obtains a GPU, so
     # without this a call that keeps failing allocation would loop to
@@ -5730,13 +6167,22 @@ def deliver_task(args) -> dict:
             return _deliver_result(False, "loop_guard", task_id, None, None,
                                    _attempts_used(task_id), max_attempts, steps,
                                    "deliver loop exceeded its iteration guard; refusing to continue")
+        if no_progress.observe(_deliver_progress_fingerprint(
+                task_id, started_this_call, wave, invocations_total)):
+            return _deliver_result(False, "loop_guard", task_id, None, None,
+                                   _attempts_used(task_id), max_attempts, steps,
+                                   f"deliver loop made no observable progress for "
+                                   f"{DELIVER_NO_PROGRESS_LIMIT} consecutive iterations "
+                                   f"(no new attempt, wave, invocation or manifest state change); "
+                                   f"refusing to continue")
         runs = _task_runs(ROOT, task_id)
-        # 1. Reuse an already-delivered run (0 CU). R2: a plain
-        # --deliver is a read-only probe (restore_local=False) and
-        # never claims a missing local copy verified; --restore-local
-        # lets the verifier pull the local MP4 back from Drive (0 GPU
-        # / 0 CU, hash-checked and fully validated before it lands).
-        restore_local = bool(getattr(args, "restore_local", False))
+        # 1. Reuse an already-delivered run (0 CU). R2 + v0.4.0 M040-3:
+        # execute mode restores a missing local MP4 from Drive by
+        # default (resolve_restore_local); --no-restore-local keeps
+        # the read-only probe, which never claims a missing local
+        # copy verified. The restore is 0 GPU / 0 CU, hash-checked
+        # and fully validated before it lands.
+        restore_local = resolve_restore_local(args)
         completed = [m for m in runs if m.get("task_state") == "TASK_COMPLETED"]
         for manifest in sorted(completed, key=lambda m: m.get("created_at_utc", ""), reverse=True):
             status, payload = _call_with_transient_retry(
@@ -5914,7 +6360,10 @@ def deliver_task(args) -> dict:
             rate = float(getattr(args, "max_rate_cu_h", 14.0))
         ledger = _read_task_ledger(task_id)
         if ledger is None:
-            ledger = _provisional_ledger(live["cu_balance"])
+            ledger = _provisional_ledger(
+                live["cu_balance"],
+                getattr(args, "project_budget_cu", None),
+                getattr(args, "per_session_budget_cu", None))
         try:
             wall = allowed_runtime_seconds(rate, live["cu_balance"], ledger)
         except Exception as e:  # noqa: BLE001 - BLOCKED / insufficient CU
@@ -6072,7 +6521,9 @@ def _try_claim_warm_session(
             "session_spent_cu": round(float(spent_cu or 0.0), 4),
             "estimated_new_task_cu": round(float(est_cu or 0.0), 4),
             "cleanup_reserve_cu": CLEANUP_RESERVE_CU,
-            "per_session_budget_cu": PER_SESSION_BUDGET_CU,
+            # v0.4.0 M040-3: the claiming task's own authorised
+            # per-session cap (ledger record, default 25.00 CU).
+            "per_session_budget_cu": _claim_per_session_cap,
             "detail": detail,
         }
         try:
@@ -6083,6 +6534,12 @@ def _try_claim_warm_session(
             pass
         record({"event": "warm_claim_decision", **payload})
 
+    # v0.4.0 M040-3: the strict fee gate binds the CLAIMING task's own
+    # authorised per-session cap (its ledger record, default 25.00 CU),
+    # not the module default — a task authorised at 20.00 CU/session
+    # must not claim past 20.00.
+    _claim_per_session_cap = float(
+        (ledger or {}).get("per_session_budget_cu") or PER_SESSION_BUDGET_CU)
     for lease in candidates:
         sid = lease.get("session_id")
         if not sid:
@@ -6116,11 +6573,11 @@ def _try_claim_warm_session(
         spent_cu = float(lease.get("session_budget_spent_cu") or 0.0)
         est_new_task_cu = round(WARM_MIN_ATTEMPT_WALL_SEC / 3600.0 * rate, 4)
         if claim_policy == "strict":
-            if spent_cu + est_new_task_cu + CLEANUP_RESERVE_CU > PER_SESSION_BUDGET_CU:
+            if spent_cu + est_new_task_cu + CLEANUP_RESERVE_CU > _claim_per_session_cap:
                 _audit_decision(sid, "denied", "strict_session_budget",
                                 spent_cu, est_new_task_cu,
                                 f"{spent_cu} + {est_new_task_cu} + {CLEANUP_RESERVE_CU} "
-                                f"> {PER_SESSION_BUDGET_CU} CU/session")
+                                f"> {_claim_per_session_cap} CU/session")
                 continue
         else:
             # attempt-anyway: the prior task's spend never deducts
@@ -6143,13 +6600,13 @@ def _try_claim_warm_session(
                                 f"{own_remaining:.2f} CU, live headroom "
                                 f"{live_headroom:.2f} CU")
                 continue
-            if spent_cu + est_new_task_cu + CLEANUP_RESERVE_CU > PER_SESSION_BUDGET_CU:
+            if spent_cu + est_new_task_cu + CLEANUP_RESERVE_CU > _claim_per_session_cap:
                 # The old gate would have refused this claim; the
                 # attempt-anyway policy overrides it, on the record.
                 _audit_decision(sid, "allowed", "attempt-anyway_override",
                                 spent_cu, est_new_task_cu,
                                 f"prior session spend {spent_cu} CU would "
-                                f"trip the old 25.00 CU/session gate; "
+                                f"trip the old {_claim_per_session_cap} CU/session gate; "
                                 f"overridden per REQ-08 (own ledger "
                                 f"remainder {own_remaining:.2f} CU, live "
                                 f"headroom {live_headroom:.2f} CU)")
@@ -6427,7 +6884,9 @@ def _authorise_spec_run(args, spec: TaskSpec, run_id: str) -> dict:
             prior_unbilled_reserve_cu=getattr(
                 args, "prior_unbilled_reserve_cu", PRIOR_TASK_UNBILLED_RESERVE_CU),
             authorize_new_task=getattr(args, "authorize_new_task", False),
-            deadline_utc=parse_task_deadline(getattr(args, "task_deadline_utc", "")))
+            deadline_utc=parse_task_deadline(getattr(args, "task_deadline_utc", "")),
+            project_budget_cu=getattr(args, "project_budget_cu", None),
+            per_session_budget_cu=getattr(args, "per_session_budget_cu", None))
     finally:
         LEDGER_PATH = prev_ledger_path
     spec_args = argparse.Namespace(**vars(args))
@@ -6511,8 +6970,10 @@ def _run_variant_inner(args) -> dict:
     LEDGER_PATH = ledger_path_for_task(ROOT, PRODUCTION_TASK_ID)
     if not all((args.execute, args.confirm_gpu, args.authorize_task_gpu, args.allow_g4, args.allow_a100_highmem)):
         raise RuntimeError("GPU blocked: require --execute --confirm-gpu --authorize-task-gpu --allow-g4 --allow-a100-highmem")
-    if float(args.project_budget_cu) != PROJECT_BUDGET_CU or float(args.per_session_budget_cu) != PER_SESSION_BUDGET_CU:
-        raise RuntimeError(f"Project budget must be {PROJECT_BUDGET_CU:.0f} CU, per-session {PER_SESSION_BUDGET_CU:.0f} CU")
+    # v0.4.0 M040-3: budgets are the explicitly authorised caps
+    # (defaults 30.00/25.00 CU); they must match the task ledger's own
+    # authorised record when one already exists.
+    _validate_task_budgets(args, _read_task_ledger(args.production_task_id))
     if args.gpu_policy != "G4_THEN_A100_HIGHMEM":
         raise RuntimeError("gpu-policy must be G4_THEN_A100_HIGHMEM")
     if not args.comfy_ref or len(args.comfy_ref) < 7:
@@ -6583,7 +7044,9 @@ def _run_variant_inner(args) -> dict:
                                                                              PRIOR_TASK_UNBILLED_RESERVE_CU),
                                            authorize_new_task=getattr(args, "authorize_new_task", False),
                                            deadline_utc=parse_task_deadline(
-                                               getattr(args, "task_deadline_utc", "")))
+                                               getattr(args, "task_deadline_utc", "")),
+                                           project_budget_cu=getattr(args, "project_budget_cu", None),
+                                           per_session_budget_cu=getattr(args, "per_session_budget_cu", None))
         # Durable run manifest (TASK-005 §4.1): the task is authorised here,
         # so the persistent record starts now and survives a controller restart.
         _manifest_create(args, ledger, spec)
@@ -6793,7 +7256,9 @@ def _run_variant_inner(args) -> dict:
         pre_max_rate = max(c["max_rate_cu_h"] for c in GPU_CHOICES.values())
         pre_deadline = (alloc_started_utc
                         + datetime.timedelta(
-                            seconds=initial_session_wall_seconds(pre_max_rate)))
+                            seconds=initial_session_wall_seconds(
+                                pre_max_rate,
+                                getattr(args, "per_session_budget_cu", None))))
         explicit_deadline = parse_task_deadline(getattr(args, "task_deadline_utc", "") or "")
         ledger_deadline = ledger.get("deadline_utc") if isinstance(ledger, dict) else None
         effective_deadline = explicit_deadline
@@ -6817,7 +7282,7 @@ def _run_variant_inner(args) -> dict:
         # or the queue-deadline backoff abort below.
         round_idx = 0
         while allocation_rounds is None or round_idx < allocation_rounds:
-            round_last_capacity_err = None
+            round_last_retryable_err = None
             # v0.3.2 R6: set when attempt 0 fails with CAPACITY_TRANSIENT
             # (503 = G4 pool empty this round). Attempt 1 is then skipped
             # outright — a second G4 `new` would hit the same empty pool
@@ -6870,10 +7335,20 @@ def _run_variant_inner(args) -> dict:
                     cmd = allocation_command(session, chosen_key, allow_g4=args.allow_g4, allow_a100_highmem=args.allow_a100_highmem)
                     # 420s: with the POST-body patch a G4 503 is retried inside
                     # the CLI (up to 3 retries, 30s each + 10/20/40s backoff).
+                    alloc_attempt_started = time.monotonic()
                     run_cli(cmd, timeout=420)
                 except Exception as e:
+                    # v0.4.0 M040-3 (REQ-04): full structured evidence
+                    # (HTTP status / exit code / endpoint / GPU / full
+                    # desensitised stdout+stderr / elapsed) — never
+                    # just a 500-char truncation.
+                    failure = _allocation_failure_record(
+                        e, gpu_model=chosen_key, endpoint="/tun/m/assign",
+                        command=cmd, started_at=alloc_attempt_started)
                     attempts.append({"session": session, "gpu": chosen_key, "round": round_idx + 1,
-                                     "status": "allocation_failed", "error": str(e)[:500]})
+                                     "status": "allocation_failed", "error": str(e)[:500],
+                                     "http_status": failure["http_status"],
+                                     "returncode": failure["returncode"]})
                     # Reconcile late allocation before deciding on fallback.
                     _sleep(5)
                     try:
@@ -6904,31 +7379,56 @@ def _run_variant_inner(args) -> dict:
                         raise
                     except Exception:
                         pass
-                    err_class = classify_allocation_error(str(e))
+                    err_class = classify_allocation_failure(failure)
+                    if err_class == "AUTH_FATAL":
+                        # v0.4.0 M040-3 (REQ-04): a single 401/403 is
+                        # not proof of a dead credential. Refresh the
+                        # token and probe the live credential once: a
+                        # working credential means a proxy transient /
+                        # edge token race (AUTH_TRANSIENT — back off
+                        # and keep grabbing cards); only a confirmed
+                        # dead credential kills the queued task.
+                        probe = _probe_credentials_after_auth_error()
+                        record({"event": "allocation_auth_probe",
+                                "session": session, "gpu": chosen_key,
+                                "run_id": args.run_id, "round": round_idx + 1,
+                                "verdict": probe["verdict"],
+                                "detail": probe["detail"]})
+                        if probe["verdict"] == "valid":
+                            err_class = "AUTH_TRANSIENT"
+                        else:
+                            _record_allocation_failure(
+                                args.run_id, session, chosen_key,
+                                round_idx + 1, failure, err_class)
+                            raise RuntimeError(
+                                f"GPU allocation failed ({chosen_key}, AUTH_FATAL, "
+                                f"credential {probe['verdict']}: {probe['detail']}): "
+                                f"{str(e)[:500]}; no fallback unless capacity failure"
+                            )
                     # TASK-HOTFIX-016 §5.1: the error class and message
                     # are durable evidence, not just an in-memory
                     # `attempts` entry — the G4 failures in the E2E run
                     # left no error text anywhere. Never infer a cause
                     # from the class alone; the class is only the
                     # recorded classification of the observed error.
-                    record({"event": "allocation_failed", "session": session,
-                            "gpu": chosen_key, "run_id": args.run_id,
-                            "round": round_idx + 1, "error_class": err_class,
-                            "error": str(e)[:500]})
+                    _record_allocation_failure(
+                        args.run_id, session, chosen_key, round_idx + 1,
+                        failure, err_class)
                     if err_class in ("AUTH_FATAL", "QUOTA_EXCEEDED", "UNKNOWN_FATAL"):
                         raise RuntimeError(
                             f"GPU allocation failed ({chosen_key}, {err_class}): {str(e)[:500]}; no fallback unless capacity failure"
                         )
-                    if err_class == "CAPACITY_TRANSIENT":
-                        round_last_capacity_err = (err_class, str(e))
+                    if err_class in ("CAPACITY_TRANSIENT", "AUTH_TRANSIENT"):
+                        round_last_retryable_err = (err_class, str(e))
                         if attempt == 0:
                             # v0.3.2 R6: first G4 attempt hit an empty
-                            # pool (503). Do not spend attempt 1 on a
-                            # second G4 `new` in the same round — it
-                            # would fail against the same pool — cut
-                            # straight to A100_HIGH_MEM (attempt 2).
-                            # Round-level backoff (M1) is untouched:
-                            # only the intra-round G4 retry is skipped.
+                            # pool (503), or a transient 401/403 whose
+                            # live credential probe passed (AUTH_TRANSIENT).
+                            # Do not spend attempt 1 on a second G4 `new`
+                            # in the same round — cut straight to
+                            # A100_HIGH_MEM (attempt 2). Round-level
+                            # backoff (M1) is untouched: only the
+                            # intra-round G4 retry is skipped.
                             fast_forward_to_a100 = True
                             ff_payload = {
                                 "session": session, "gpu": chosen_key,
@@ -6949,7 +7449,7 @@ def _run_variant_inner(args) -> dict:
                             continue
                         if attempt < len(GPU_ATTEMPT_PLAN) - 1:
                             continue
-                        break  # inner round exhausted on CAPACITY_TRANSIENT
+                        break  # inner round exhausted on a retryable class
                     # TRANSPORT_TRANSIENT: retry the SAME GPU once
                     # (attempt 0 -> 1, both G4). Never fall back to A100.
                     if err_class == "TRANSPORT_TRANSIENT" and chosen_key == "G4" and attempt == 0:
@@ -6979,10 +7479,10 @@ def _run_variant_inner(args) -> dict:
             # v0.4.0 M040-1: unlimited rounds (allocation_rounds None)
             # keep going until the queue deadline ends the backoff
             # below; bounded rounds stop after the last round.
-            if round_last_capacity_err is not None and (
+            if round_last_retryable_err is not None and (
                     allocation_rounds is None
                     or round_idx + 1 < allocation_rounds):
-                err_class, err_msg = round_last_capacity_err
+                err_class, err_msg = round_last_retryable_err
                 delay = compute_backoff_delay(round_idx, jitter_fn=_jitter)
                 if queue_deadline_str is not None:
                     # Queueing: the backoff aborts only when sleeping
@@ -7027,9 +7527,9 @@ def _run_variant_inner(args) -> dict:
                 _sleep(delay)
                 round_idx += 1
                 continue
-            if round_last_capacity_err is not None:
+            if round_last_retryable_err is not None:
                 raise RuntimeError(
-                    f"GPU allocation failed ({chosen_key}): {round_last_capacity_err[1][:500]}; "
+                    f"GPU allocation failed ({chosen_key}): {round_last_retryable_err[1][:500]}; "
                     f"exhausted {allocation_rounds if allocation_rounds is not None else 'unlimited'} round(s)"
                 )
             # Defensive: no capacity error and no GPU — the inner loop
@@ -7108,19 +7608,41 @@ def _run_variant_inner(args) -> dict:
                 gpu_info = probe_actual_gpu(session, chosen_key)
                 record({"event": "gpu_probed", "session": session, **gpu_info})
                 live = _inspect_live(args.run_id)
-                if live["rate"] is None or live["rate"] <= 0 or live["rate"] > args.max_rate_cu_h:
-                    raise RuntimeError("Unknown/excessive live CU/hr rate")
-                live_rate_observed = live["rate"]
+                if live["rate"] is not None and float(live["rate"]) > args.max_rate_cu_h:
+                    raise RuntimeError(
+                        f"Excessive live CU/hr rate: {live['rate']} > "
+                        f"{args.max_rate_cu_h} CU/h")
+                if live["rate"] is None or float(live["rate"]) <= 0:
+                    # v0.4.0 M040-3: a freshly allocated GPU's Google
+                    # billing table has not ticked yet — rate 0/None is
+                    # the normal just-allocated state, not a bad card.
+                    # Budget at the GPU's conservative ceiling
+                    # (choice max_rate_cu_h, 14.0 CU/h) and log it;
+                    # later polls read the real positive rate and the
+                    # watchdog enforces the real burn from then on
+                    # (should_stop re-reads the live rate every poll),
+                    # so the ceiling only bounds the initial wall.
+                    effective_rate = float(choice["max_rate_cu_h"])
+                    record({"event": "live_rate_lagging",
+                            "session": session, "gpu": chosen_key,
+                            "run_id": args.run_id,
+                            "live_rate": live["rate"],
+                            "fallback_rate_cu_h": effective_rate,
+                            "detail": "billing table not yet ticked after allocation; "
+                                      "budgeting at the GPU rate ceiling until a real rate is read"})
+                else:
+                    effective_rate = float(live["rate"])
+                live_rate_observed = effective_rate
                 # Reconcile ledger with the live balance after allocation.
                 ledger = reconcile_budget(ledger, live["cu_balance"], LEDGER_PATH)
                 # Unbilled-session estimate: the posted balance lags the real
                 # burn, so gate on the effective balance too (item 7). At this
                 # point only ~1-2 min have elapsed, so the estimate is small;
                 # the watchdog applies the same estimate on every poll.
-                unbilled = estimate_unbilled_cu(session_rec.get("started_at_utc"), live["rate"])
+                unbilled = estimate_unbilled_cu(session_rec.get("started_at_utc"), effective_rate)
                 record({"event": "unbilled_estimate", "session": session, "unbilled_cu": unbilled,
-                        "rate_cu_h": live["rate"], "posted_balance_cu": live["cu_balance"]})
-                budget_sec = allowed_runtime_seconds(live["rate"], live["cu_balance"], ledger,
+                        "rate_cu_h": effective_rate, "posted_balance_cu": live["cu_balance"]})
+                budget_sec = allowed_runtime_seconds(effective_rate, live["cu_balance"], ledger,
                                                      session_spent_cu=unbilled, unbilled_cu=unbilled)
                 budget_sec = min(budget_sec, args.max_wall_sec)
                 if budget_sec < 300:
@@ -7145,12 +7667,12 @@ def _run_variant_inner(args) -> dict:
                     args.production_task_id,
                     session_deadline_utc=session_budget_deadline_utc)
                 record({"event": "watchdog_deadline_updated", "session": session,
-                        "budget_sec": budget_sec, "rate_cu_h": live["rate"],
+                        "budget_sec": budget_sec, "rate_cu_h": effective_rate,
                         "deadline_utc": session_budget_deadline_utc})
                 # TASK-006 P1-B: the bootstrap sequence lives in
                 # _run_bootstrap (durable per-step state, resumable).
                 boot = _run_bootstrap(args, session, run_dir, budget_sec,
-                                    live["rate"], start)
+                                    effective_rate, start)
             else:
                 # Warm reuse: no probe, no bootstrap — the health probe
                 # already proved the resident ComfyUI, and the models are
@@ -7240,7 +7762,12 @@ def _run_variant_inner(args) -> dict:
                         _need_cu = (WARM_MIN_ATTEMPT_WALL_SEC / 3600.0 * _rate_i
                                     + CLEANUP_RESERVE_CU)
                         _remain_project = remaining_project_cu(_ledger_i)
-                        _remain_session = max(0.0, PER_SESSION_BUDGET_CU - _session_spent_cu)
+                        # v0.4.0 M040-3: the per-session cap is the
+                        # spec's own ledger record (default 25.00 CU).
+                        _per_session_cap_i = float(
+                            (_ledger_i or {}).get("per_session_budget_cu")
+                            or PER_SESSION_BUDGET_CU)
+                        _remain_session = max(0.0, _per_session_cap_i - _session_spent_cu)
                         try:
                             _headroom = (effective_balance_cu(
                                 float(_live_i.get("cu_balance") or 0.0), 0.0)
@@ -7255,7 +7782,7 @@ def _run_variant_inner(args) -> dict:
                                       "run_id": batch_run_ids[_rest.task_id],
                                       "status": "session_exhausted",
                                       "reason": f"session budget exhausted: {_remain_session:.2f} CU "
-                                                f"left of the 25.00 CU/session cap "
+                                                f"left of the {_per_session_cap_i:.2f} CU/session cap "
                                                 f"(need {_need_cu:.2f} CU)"}
                                 batch_results.append(_r)
                                 _update_batch_state(args.production_task_id, _rest.task_id,
@@ -7680,7 +8207,12 @@ def _execute_spec_on_session(args, spec, session, run_dir, boot, budget_sec,
         download_remote_comfyui_log(session, run_dir)
         raise
     record({"event": "worker_done", "variant": variant, "session": session, "done": done_info})
-    _manifest_update(args.run_id, task_state="INFERENCE_COMPLETED",
+    # v0.4.0 M040-3 (REQ-09): the worker may already have recorded
+    # REMOTE_UPLOAD_VERIFIED (via _record_remote_upload during the
+    # poll loop) — a local TEMPORARY write-back then would be a stale
+    # double-writer move, so this helper drops it when the manifest
+    # is already past the remote upload.
+    _manifest_update_delivery_state(args.run_id, task_state="INFERENCE_COMPLETED",
                      last_verified_stage="INFERENCE_COMPLETED",
                      artifacts={"delivery_state": "TEMPORARY"})
     # TASK-006 P1-A: record AFTER the TEMPORARY update, so a
@@ -7713,7 +8245,7 @@ def _execute_spec_on_session(args, spec, session, run_dir, boot, budget_sec,
     except Exception:
         pass
     info = download_and_validate_variant(session, variant, args.run_id, spec)
-    _manifest_update(args.run_id, task_state="VIDEO_VALIDATED",
+    _manifest_update_delivery_state(args.run_id, task_state="VIDEO_VALIDATED",
                      last_verified_stage="VIDEO_VALIDATED",
                      artifacts={"local_sha256": info["sha256"],
                                 "local_frames": info["frame_count"],
@@ -7754,7 +8286,8 @@ def test_or_run(args):
             print(json.dumps({"goal": "A/B R2V", "gpu": "G4_THEN_A100_HIGHMEM", "poster_sha256": POSTER_SHA256,
                               "video_frames_per_variant": 274, "output": "1080x1920, 24fps",
                               "historic_remaining_cu": HIST_REMAIN, "historic_stop_balance": HARD_STOP,
-                              "project_budget_cu": PROJECT_BUDGET_CU, "per_session_budget_cu": PER_SESSION_BUDGET_CU,
+                              "project_budget_cu": float(getattr(args, "project_budget_cu", PROJECT_BUDGET_CU)),
+                              "per_session_budget_cu": float(getattr(args, "per_session_budget_cu", PER_SESSION_BUDGET_CU)),
                               "no_gpu_created": True, "workflows": "Require API-format official R2V workflow and four-file server-verified manifest"}, ensure_ascii=False, indent=2))
             return
         print(json.dumps({"goal": "MiniMax-H3 generic task", "gpu": "G4_THEN_A100_HIGHMEM",
@@ -7770,7 +8303,8 @@ def test_or_run(args):
                           "duration_sec": round(spec.duration_sec, 4),
                           "steps": spec.steps, "seed": spec.seed,
                           "output": f"{spec.output_width}x{spec.output_height}, {spec.fps}fps",
-                          "project_budget_cu": PROJECT_BUDGET_CU, "per_session_budget_cu": PER_SESSION_BUDGET_CU,
+                          "project_budget_cu": float(getattr(args, "project_budget_cu", PROJECT_BUDGET_CU)),
+                          "per_session_budget_cu": float(getattr(args, "per_session_budget_cu", PER_SESSION_BUDGET_CU)),
                           "no_gpu_created": True, "workflows": "Require API-format official R2V workflow and four-file server-verified manifest"}, ensure_ascii=False, indent=2))
         return
     if args.action == "preflight":
@@ -7921,7 +8455,12 @@ def main():
                              "TASK_COMPLETED run's local MP4 is missing, pull it "
                              "back from its Drive archive (0 GPU / 0 CU, "
                              "hash-checked and fully validated before it lands). "
-                             "Without this flag deliver is a read-only probe and "
+                             "v0.4.0 M040-3: execute mode already restores by "
+                             "default; this flag forces it on for a probe run.")
+    parser.add_argument("--no-restore-local", action="store_true",
+                        help="v0.4.0 M040-3, deliver only: disable the execute-mode "
+                             "default that restores a missing local MP4 from its "
+                             "Drive archive; deliver stays a read-only probe and "
                              "never claims a missing local copy verified.")
     parser.add_argument("--max-task-attempts", type=int, default=DEFAULT_MAX_TASK_ATTEMPTS,
                         help="TASK-008: deliver / run --auto-recover: maximum GPU "

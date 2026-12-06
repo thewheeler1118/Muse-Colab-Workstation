@@ -132,6 +132,94 @@ no macOS script, no private path, no real TaskSpec, no Drive ID.
 See `docs/upstream/UPSTREAM_LOCK.json`, `PORTING_LEDGER.md`,
 `COMPATIBILITY_MATRIX.md`.
 
+### M040-3 — Six false-kill / false-alarm cleanups (REQ-03/04/09/10)
+
+- whoami process cache + exponential backoff (REQ-03): one
+  successful `colab whoami` per process per auth, shared by
+  `drive_depot.account_matches` and
+  `h3_gpu_lease_registry.current_owner_id`; at most 5 attempts
+  sleeping 2/5/10/20 s. Timeout / spawn failure / non-zero exit /
+  email-less output with no explicit credential evidence is
+  `whoami_transient` (retried); only `invalid_grant` / expired-token /
+  re-auth evidence is `whoami_credential` (fails fast, no retry). The
+  cache invalidates on credential refresh (preflight
+  `_token_freshness`, `_probe_credentials_after_auth_error`); a new
+  process starts empty. Confirmed credential failure still errors.
+- Allocation-failure full desensitised evidence + 401/403 true/false
+  discrimination (REQ-04): `run_cli` attaches the full redacted
+  result as `err._cli_result`; `h3_budget.classify_allocation_failure`
+  classifies on structured fields (HTTP status, returncode, endpoint,
+  GPU) with text substrings only as fallback. Every allocation
+  failure writes `runs/<run_id>/allocation_failures.jsonl` (full
+  stdout/stderr, returncode, GPU, endpoint, status, elapsed) plus a
+  structured `allocation_failed` audit event (stdout/stderr truncated
+  to 4000 chars each, flagged). On AUTH_FATAL the controller calls
+  `_probe_credentials_after_auth_error` (forced
+  `ensure_token_freshness` + one live `read_live_usage`): a valid
+  verdict reclassifies to AUTH_TRANSIENT and the queue keeps grabbing
+  cards; only a confirmed-invalid verdict fails fast.
+- New-machine `colab usage` rate lag: rate None/0 no longer raises.
+  The run budgets at the GPU ceiling (`choice["max_rate_cu_h"]`,
+  14.0 CU/h) and records `live_rate_lagging`; only
+  `live["rate"] > args.max_rate_cu_h` refuses. Later polls read the
+  real positive rate and the watchdog tightens from then on. The same
+  fallback applies to both resume sites.
+- Custom budgets by explicit authorisation: the 30.00/25.00 CU
+  defaults are unchanged, but the `!= 30.0 / != 25.0` hard locks in
+  `h3_budget._validate_ledger`, `h3_controller` and
+  `h3_mount_acceptance` are replaced by "positive, per-session ≤
+  project, matching the ledger's own authorised record".
+  `config/budget_policy.yaml` still documents the defaults only; a
+  custom authorisation lives on the ledger. ADR-001 carries a dated
+  v0.4.0 amendment note; AGENTS.md, `docs/architecture.md`,
+  `docs/execution_flow.md` and
+  `docs/issues/p1-account-safe-30cu-ledger.md` are updated to the new
+  rule.
+- `--deliver` default self-heal + loop-guard unbinding: execute mode
+  now restores a missing local MP4 by default
+  (`resolve_restore_local`: `--no-restore-local` >
+  `--restore-local` > execute-mode default; probe runs stay
+  read-only unless `--restore-local` is passed), with both flags
+  passed through by `scripts/run_h3_task.sh`. The named
+  `guard > max_attempts + 10` threshold does not exist in the code
+  (deviation, see below) — the actual guard was
+  `QUEUE_GUARD_ITERATIONS = 100000`; it is kept as an absolute
+  backstop behind the new `_NoProgressGuard`, which trips after
+  `DELIVER_NO_PROGRESS_LIMIT = 3` consecutive iterations with an
+  identical progress fingerprint (attempts, wave, invocations, run
+  manifest states) and logs `loop_guard` with an explicit
+  no-progress reason. It connects to M040-1's `started_this_call`
+  per-call gate and the queue deadline, so a progressing loop never
+  trips it.
+- Non-interactive path (REQ-09/10): in preflight, `pty_capability`
+  and `cli_drivemount_timeout_patch` are non-blocking diagnostics
+  when `drive_source == "download"` (still hard blocks in mount
+  mode); `scripts/verify_drive.sh` auto-resolves
+  `.venv-colab-cli/bin/python` (then `.venv/bin/python`, then
+  `python3`). Delivery-state double-writer: the controller's
+  `_manifest_update_delivery_state` skips TEMPORARY / COMPLETE_LOCAL
+  write-backs when the manifest is already at
+  REMOTE_UPLOAD_VERIFIED or later (task state still advances), and
+  the manifest's own backward-write refusal is now logged as the
+  observable warning `DELIVERY_STATE_STALE_WRITE` instead of ANOMALY
+  (true illegal task-state moves still log ANOMALY). Delivery
+  evidence distinguishes a same-run re-verified worker upload
+  (`worker_upload_verified: True, reused_prior_run: False`, plus a
+  plain-language `reuse_note`) from a genuine prior-run reuse; the
+  compat `reused_existing` field is kept.
+- Tests: new `tests/test_v040_m3_gates.py` (36 tests) plus updated
+  `test_fault_injection` rate tests, `test_v030_m1_backoff` (probe
+  pinned invalid), `test_v032_r2_delivery_verify` (execute-mode
+  restore default), `test_run_manifest` (stale-write warning) and
+  `test_config_contract` (YAML documents defaults only). Full suite:
+  1322 tests, 0 failures (baseline 1283; +39 = 36 new + 1 rate split
+  + 1 config + 1 deliver-flag split), skipped=8.
+- Deviation: the task brief named a `guard > max_attempts + 10`
+  threshold to remove; no such guard exists in the code — the real
+  guard is `QUEUE_GUARD_ITERATIONS = 100000` in both deliver loops.
+  It was kept as the absolute backstop behind the no-progress guard
+  rather than removed outright, so the loop can never be unbounded.
+
 ### R1 (P0) — ComfyUI `/prompt` tri-state submit idempotency
 
 - `h3_remote_worker.py`: `_find_prompt_by_client_id` now returns

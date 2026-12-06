@@ -11,7 +11,10 @@ How to work in this repo. Read this before changing anything.
    CI never touches a GPU, Drive, or any credential.
 2. **Per-task 30 CU, never cumulative** (ADR-001). If someone says "add
    30 CU", treat it as a NEW task with its own ledger — never top up an
-   old one. The controller refuses `--project-budget-cu` ≠ 30.0.
+   old one. The defaults are 30.00 CU project / 25.00 CU per session;
+   a different cap is allowed only when explicitly authorised, and
+   then it must match the task ledger's own authorised record
+   (v0.4.0 M040-3).
 3. **Fail closed, don't paper over.** A bare exec returncode 0 is not
    success; a mount exit 0 is not proof of a mount; a READY flag file is
    not proof of a depot. If a check fails, say so with the evidence.

@@ -35,14 +35,14 @@
     },
     {
       "path": "AGENTS.md",
-      "size_bytes": 5180,
-      "sha256": "a3661920ed677ec6ba9530fbf242ddc6298b6cadde92a13b25a6ae9e0d8f9d9f",
+      "size_bytes": 5332,
+      "sha256": "5b619d8ad9262cb14adc7b992c5ce5547cf38f4a7ae53ae6b32080361fef3ac1",
       "role": "Supporting file"
     },
     {
       "path": "CHANGELOG.md",
-      "size_bytes": 60097,
-      "sha256": "b03808a9ee4ee011d6efd83623a1078cfa99a1195886d9ba0166c7415dad368e",
+      "size_bytes": 65362,
+      "sha256": "6c3cd96c6e63cff8908887186474f002b2bdd4c2d2996e527e35b2ad84de0faa",
       "role": "Supporting file"
     },
     {
@@ -113,8 +113,8 @@
     },
     {
       "path": "config/budget_policy.yaml",
-      "size_bytes": 1147,
-      "sha256": "0859bd9b57628b34b5a4980663b5bec1c8ceebb72fb76131ee2ebeedc148e8a3",
+      "size_bytes": 1290,
+      "sha256": "f516cca622b336552f86f1669b4074dae18d1e19f6c94af3a2d7b5ac2ee081d4",
       "role": "Configuration (mirrors code constants; asserted by tests)"
     },
     {
@@ -167,8 +167,8 @@
     },
     {
       "path": "docs/architecture.md",
-      "size_bytes": 5104,
-      "sha256": "efd628b47a462ace49f9b9f72e1d80aee06d04a48e2e434eabf6d994879b95d9",
+      "size_bytes": 5203,
+      "sha256": "37cf52fa832386f83f6b5a453960ec2d066afe1b89e01c0903eda323872022df",
       "role": "Documentation / evidence"
     },
     {
@@ -209,8 +209,8 @@
     },
     {
       "path": "docs/decisions/ADR-001.md",
-      "size_bytes": 946,
-      "sha256": "f23d1e16b52e19e2267de7405ee95f8fe7a38186811e3e6cdb1ca3e8bfc2467d",
+      "size_bytes": 1591,
+      "sha256": "d3b028129f0104bcbb6e91f96a49b21e26071ad90cc3b8557843889248e4f6c1",
       "role": "Documentation / evidence"
     },
     {
@@ -245,8 +245,8 @@
     },
     {
       "path": "docs/execution_flow.md",
-      "size_bytes": 15696,
-      "sha256": "3617330f42abccc0e6f7bb30bccdb36873c58520af4a2d075351b06ac18c54c5",
+      "size_bytes": 16005,
+      "sha256": "7ef27e02e78e7eec82f325d4f9b93189052a81b3b534602b0ff0d3eecc2620c4",
       "role": "Documentation / evidence"
     },
     {
@@ -419,8 +419,8 @@
     },
     {
       "path": "docs/issues/p1-account-safe-30cu-ledger.md",
-      "size_bytes": 1618,
-      "sha256": "cfbd8fef88a03dd52e551b98d60244e2ed3989e01bfc0cb435ef186b78385420",
+      "size_bytes": 1768,
+      "sha256": "17a6d483abfac6cb4e20f999696d08c6d2899eef92dce4f5af186f1ec8b9108c",
       "role": "Documentation / evidence"
     },
     {
@@ -611,8 +611,8 @@
     },
     {
       "path": "drive_depot.py",
-      "size_bytes": 59081,
-      "sha256": "34d3a21920069bb94656c883ca890bf0b8743a10c10a88ec1f80ac8772d91124",
+      "size_bytes": 64579,
+      "sha256": "e72f917b865870e4ff5dc98436b8ff32bca17a9f1953c1fc50aace4acab6fc7f",
       "role": "Model depot init / seed / verify via Drive API (READY manifest)"
     },
     {
@@ -653,8 +653,8 @@
     },
     {
       "path": "h3_budget.py",
-      "size_bytes": 26684,
-      "sha256": "bd27ea8a9c78aa3c0dcc9c8ee41f506314d411033efbe9858fd5ae6083c95f9f",
+      "size_bytes": 34054,
+      "sha256": "20b2bf1cada6e51c9a62b2464700f6e8b98ccdb10e91efd36b38593eb2fc5739",
       "role": "Per-task CU ledger (30 CU) + GPU choice policy (G4/G4/A100_HIGH_MEM)"
     },
     {
@@ -671,8 +671,8 @@
     },
     {
       "path": "h3_controller.py",
-      "size_bytes": 414334,
-      "sha256": "2c84c1f850849e10c6daa047e702542a8509f0606a9263f1d7243559d6dae7b5",
+      "size_bytes": 443404,
+      "sha256": "fcfd672b5d01457eb14a9ecc728b6b13adf1e9fc4b2b1ee5dea6394616823be4",
       "role": "Run orchestration: preflight, allocation, mount, worker exec, download, stop"
     },
     {
@@ -719,8 +719,8 @@
     },
     {
       "path": "h3_gpu_lease_registry.py",
-      "size_bytes": 35401,
-      "sha256": "8bb3024f1619cc3c46e82b4044c69065f824ca281b1722fcce0fcaf554796a3f",
+      "size_bytes": 35885,
+      "sha256": "94bbba285fcdcb424b2b34be6533380023cbfedeb46c97800db2a2c157f153d2",
       "role": "Supporting file"
     },
     {
@@ -749,8 +749,8 @@
     },
     {
       "path": "h3_mount_acceptance.py",
-      "size_bytes": 15815,
-      "sha256": "29bd6860f8ad47d394115426035664ac3e8befee36259d0bfdd00c45baa87b4e",
+      "size_bytes": 16318,
+      "sha256": "29c4dfbc290678612d9b5bc093794597fa0bb1ec95b41d47f1ddab7f5d9a3fac",
       "role": "Mount acceptance checks (local workflow + manifest validation)"
     },
     {
@@ -791,8 +791,8 @@
     },
     {
       "path": "h3_run_manifest.py",
-      "size_bytes": 27241,
-      "sha256": "efbd9f7b5cab9347c9e599498a264da010b9a34efc5f2dca919c75540f0a8b86",
+      "size_bytes": 27882,
+      "sha256": "f1ddc97d4f603a25b629d52f41d3dbe0285d869b242154cabe29a86ecd51d45f",
       "role": "Supporting file"
     },
     {
@@ -1001,8 +1001,8 @@
     },
     {
       "path": "scripts/run_h3_task.sh",
-      "size_bytes": 13640,
-      "sha256": "662d847941c996644f57b713a46a3c31593ad4e825329b5ced59faf5c6f9557c",
+      "size_bytes": 14588,
+      "sha256": "0a42106449f25943baa5f2ea835e49c58df97cad5572235f57563f9f3593cc31",
       "role": "Operator wrapper / offline check"
     },
     {
@@ -1013,8 +1013,8 @@
     },
     {
       "path": "scripts/verify_drive.sh",
-      "size_bytes": 1692,
-      "sha256": "bb71fb6dce9cc6b0f19d389a440a10d2069a424f518430e5ef35b7d535f19989",
+      "size_bytes": 2133,
+      "sha256": "8a8f5ba82356bc81c65e64b79cad96422acae58c7453325085b812603005415e",
       "role": "Operator wrapper / offline check"
     },
     {
@@ -1079,8 +1079,8 @@
     },
     {
       "path": "tests/test_config_contract.py",
-      "size_bytes": 3257,
-      "sha256": "c9f0741a3147d7bfd04a7a7b052856859e81cf86ab71a3ebe3d6bf042ad0e8d5",
+      "size_bytes": 3858,
+      "sha256": "424df0917e3e60b33b3c7ca9bbe3a0de53c8e567cdac3df10a520f3503613a8a",
       "role": "NEW tests: config YAMLs equal code constants (4 tests)"
     },
     {
@@ -1169,14 +1169,14 @@
     },
     {
       "path": "tests/test_fault_injection.py",
-      "size_bytes": 62972,
-      "sha256": "15b41add26e7a5f813b5295c9c2805f8b7bc82771e93737c0517d4d1f39d2307",
+      "size_bytes": 63753,
+      "sha256": "c5d72a3c64ff1fa9373f5dc1436102175c028236abbb9ecc3bc8cd9fa6d87136",
       "role": "Tests"
     },
     {
       "path": "tests/test_gpu_lease_registry.py",
-      "size_bytes": 18238,
-      "sha256": "f0092548f408de8b9699c35ade0d0bae38a173a9355a8799b3348a0d2c930c0b",
+      "size_bytes": 18840,
+      "sha256": "0ddf84008aad46bd24989b486a4d3ca073cd269a4500d39d077a765ed5e8522a",
       "role": "Tests"
     },
     {
@@ -1259,8 +1259,8 @@
     },
     {
       "path": "tests/test_run_manifest.py",
-      "size_bytes": 19343,
-      "sha256": "db3de03bf5b4e052dd0562e51183a64bccdc4e250d61277441ea9291d478d456",
+      "size_bytes": 19652,
+      "sha256": "87d5d45c518f614d3e58e466b5a145a193325abc020fcaf08b1c17559f5c7cda",
       "role": "Tests"
     },
     {
@@ -1325,8 +1325,8 @@
     },
     {
       "path": "tests/test_v030_m1_backoff.py",
-      "size_bytes": 14628,
-      "sha256": "4143ec5011db6154fcb00fa04611833c5d18da159689bba8ecc7509617471b2e",
+      "size_bytes": 15326,
+      "sha256": "4f727bf7ff0739c41af48f66f812b551adc31c2f3e93718c4d33d3094e0adc19",
       "role": "Tests"
     },
     {
@@ -1373,8 +1373,8 @@
     },
     {
       "path": "tests/test_v032_r2_delivery_verify.py",
-      "size_bytes": 20767,
-      "sha256": "5456f19b975803f28a7e04516a7b59e41d525e3c05d23d9a9c952c637201c0e5",
+      "size_bytes": 21201,
+      "sha256": "05a4adec309e5d2f84db87949565f7a438e7ed79f251b503cf91365e37fb0a5b",
       "role": "Tests"
     },
     {
@@ -1411,6 +1411,12 @@
       "path": "tests/test_v040_m2_batch_warm.py",
       "size_bytes": 37515,
       "sha256": "be43d0677f10f8c85caf548ed6cbc59df66cc4a189814b80f2f71a59ce913811",
+      "role": "Tests"
+    },
+    {
+      "path": "tests/test_v040_m3_gates.py",
+      "size_bytes": 37154,
+      "sha256": "2483faae171d135eba9a1ab59305877337f9cc0bfb3d186d99774725d95aa534",
       "role": "Tests"
     },
     {

@@ -124,26 +124,37 @@ def owner_id_for(email: str) -> str:
     return hashlib.sha256(email.strip().casefold().encode()).hexdigest()[:16]
 
 
-def current_owner_id(colab_auth: str = "adc") -> str:
+def current_owner_id(colab_auth: str = "adc", sleep_fn=None) -> str:
     """Hash of the Colab account email for this host's ADC.
 
     Runs the same hidden `colab whoami` command `account_matches`
     uses. Raises when the CLI is unavailable or the output lacks an
     email — the caller must fail closed (no stop without an owner).
     The email itself is never returned, logged, or stored.
-    """
-    from drive_depot import resolve_colab_executable
 
-    exe = resolve_colab_executable()
-    proc = subprocess.run([exe, "--auth=" + colab_auth, "whoami"],
-                          input="", capture_output=True, text=True,
-                          timeout=65, check=False)
-    if proc.returncode:
-        raise RuntimeError("CLI whoami unavailable or not authorized")
-    mat = re.search(r"^Email:\s*([^\s]+@[^\s]+)\s*$", proc.stdout, re.I | re.M)
-    if not mat:
-        raise RuntimeError("CLI whoami output lacks email; refuse owner assertion")
-    return owner_id_for(mat.group(1))
+    v0.4.0 M040-3 (REQ-03): the lookup is drive_depot.cached_cli_email,
+    so both whoami call sites share ONE process-level cache (one
+    successful subprocess per process per auth) and the same bounded
+    exponential-backoff retry (5 attempts, 2/5/10/20 s). A transient
+    subprocess failure is retried, never mistaken for a credential
+    failure; only explicit credential evidence (invalid_grant /
+    expired token / re-auth) fails fast. The cache is invalidated by
+    invalidate_owner_id_cache() after a credential refresh; a new
+    process starts empty.
+    """
+    from drive_depot import cached_cli_email
+
+    return owner_id_for(cached_cli_email(colab_auth, sleep_fn=sleep_fn))
+
+
+def invalidate_owner_id_cache(colab_auth: str | None = None) -> None:
+    """Drop the cached whoami email (all auth values when None).
+
+    Call after any credential refresh; the next lookup re-runs
+    `colab whoami` once. See drive_depot.invalidate_cli_email_cache."""
+    from drive_depot import invalidate_cli_email_cache
+
+    invalidate_cli_email_cache(colab_auth)
 
 
 class MirrorConflictError(RuntimeError):

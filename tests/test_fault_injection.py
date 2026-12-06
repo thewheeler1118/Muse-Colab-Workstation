@@ -917,15 +917,31 @@ class GpuFaultTest(unittest.TestCase):
         self.assertEqual(len(h.stop_cli_sessions), 1)
         self.assertEqual(h.archive_calls, [])
 
-    def test_gpu_rate_unknown(self):
+    def test_gpu_rate_lagging_uses_ceiling_not_kill(self):
+        # v0.4.0 M040-3: a freshly allocated GPU's billing table has
+        # not ticked yet (rate None/0) — that is the normal
+        # just-allocated state, not a bad card. The run budgets at
+        # the 14.0 CU/h ceiling and continues; only a rate ABOVE the
+        # ceiling still refuses.
         h = self.h
         h.inspect_plan = [
             {"cu_balance": 150.0, "rate": 5.0, "sessions": []},
             {"cu_balance": 150.0, "rate": None, "sessions": []},
         ]
+        res = h.run()
+        self.assertEqual(h.manifest_state()[0], "TASK_COMPLETED")
+        self.assertEqual(res["delivery"]["drive_file_id"], "drive-file-1")
+        self.assertIn("live_rate_lagging", h.audit_jsonl_text())
+
+    def test_gpu_rate_excessive_still_refused(self):
+        h = self.h
+        h.inspect_plan = [
+            {"cu_balance": 150.0, "rate": 5.0, "sessions": []},
+            {"cu_balance": 150.0, "rate": 15.0, "sessions": []},
+        ]
         with self.assertRaises(RuntimeError) as ctx:
             h.run()
-        self.assertIn("Unknown/excessive live CU/hr rate", str(ctx.exception))
+        self.assertIn("Excessive live CU/hr rate", str(ctx.exception))
         self.assertEqual(h.manifest_state()[0], "FAILED")
         self.assertEqual(len(h.stop_cli_sessions), 1)
         self.assertEqual(h.archive_calls, [])

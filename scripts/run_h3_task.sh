@@ -19,7 +19,10 @@
 #   starts a controlled new attempt (default --max-task-attempts 2,
 #   max 10). --run-id is optional there (a fresh id is derived per
 #   attempt); --task-deadline-utc is the metric deadline and no longer
-#   bounds queueing. v0.4.0 M040-1 queueing: --deliver waits for a GPU
+#   bounds queueing. v0.4.0 M040-3: --deliver self-heals a missing
+#   local MP4 from its Drive archive by default in execute mode
+#   (0 GPU / 0 CU, hash-checked); --no-restore-local keeps the
+#   read-only probe. --restore-local forces it on for a probe run. v0.4.0 M040-1 queueing: --deliver waits for a GPU
 #   until --queue-timeout-hours (default 24, 0 = unbounded) or
 #   --queue-deadline-utc, in waves separated by --wave-cooldown-sec
 #   (default 600 s ±15%); --allocation-rounds takes 1..N, 0 or
@@ -42,7 +45,7 @@
 #   [--allocation-rounds N|0|unlimited] [--bootstrap-mode bundled|legacy]
 #   [--keep-warm-ttl SEC] [--warm-claim-policy strict|attempt-anyway]
 #   [--queue-timeout-hours H] [--queue-deadline-utc UTC]
-#   [--wave-cooldown-sec SEC]
+#   [--wave-cooldown-sec SEC] [--restore-local | --no-restore-local]
 # Multi-spec batch (v0.4.0 M040-2): repeat --task-spec, or pass one
 # --batch-spec file (a JSON list of spec paths / inline specs). The
 # batch runs on ONE GPU session; --production-task-id names the batch
@@ -63,6 +66,7 @@ cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 CONFIRM_LIVE=0; VARIANT=""; TASK_SPECS=(); BATCH_SPEC=""; RUN_ID=""; TASK_ID=""; AUTHORIZE_NEW_TASK=0
 DELIVER=0; AUTO_RECOVER=0; MAX_ATTEMPTS=""; TASK_DEADLINE=""; ALLOCATION_ROUNDS=""; BOOTSTRAP_MODE=""; KEEP_WARM_TTL=""
+RESTORE_LOCAL=0; NO_RESTORE_LOCAL=0
 WARM_CLAIM_POLICY=""
 QUEUE_TIMEOUT_HOURS=""; QUEUE_DEADLINE=""; WAVE_COOLDOWN_SEC=""
 while [ $# -gt 0 ]; do
@@ -76,6 +80,8 @@ while [ $# -gt 0 ]; do
     --authorize-new-task) AUTHORIZE_NEW_TASK=1; shift ;;
     --deliver) DELIVER=1; shift ;;
     --auto-recover) AUTO_RECOVER=1; shift ;;
+    --restore-local) RESTORE_LOCAL=1; shift ;;
+    --no-restore-local) NO_RESTORE_LOCAL=1; shift ;;
     --max-task-attempts) MAX_ATTEMPTS="$2"; shift 2 ;;
     --allocation-rounds) ALLOCATION_ROUNDS="$2"; shift 2 ;;
     --bootstrap-mode) BOOTSTRAP_MODE="$2"; shift 2 ;;
@@ -99,6 +105,8 @@ if [ "${#TASK_SPECS[@]}" -gt 0 ] && [ -n "$BATCH_SPEC" ]; then echo "REFUSED: --
 if [ -z "$VARIANT" ] && [ "${#TASK_SPECS[@]}" -eq 0 ] && [ -z "$BATCH_SPEC" ]; then echo "REFUSED: --task-spec <spec.json> [--task-spec ...] | --batch-spec <batch.json> | --variant A|B is required" >&2; exit 2; fi
 if [ -n "$VARIANT" ] && [ "$VARIANT" != "A" ] && [ "$VARIANT" != "B" ]; then echo "REFUSED: --variant must be A or B" >&2; exit 2; fi
 if [ "$DELIVER" -eq 1 ] && [ "$AUTO_RECOVER" -eq 1 ]; then echo "REFUSED: --deliver and --auto-recover conflict; pass at most one" >&2; exit 2; fi
+if [ "$RESTORE_LOCAL" -eq 1 ] && [ "$NO_RESTORE_LOCAL" -eq 1 ]; then echo "REFUSED: --restore-local and --no-restore-local conflict; pass at most one" >&2; exit 2; fi
+if { [ "$RESTORE_LOCAL" -eq 1 ] || [ "$NO_RESTORE_LOCAL" -eq 1 ]; } && [ "$DELIVER" -ne 1 ] && [ "$AUTO_RECOVER" -ne 1 ]; then echo "REFUSED: --restore-local / --no-restore-local needs --deliver or --auto-recover" >&2; exit 2; fi
 if [ -n "$MAX_ATTEMPTS" ] && [ "$DELIVER" -ne 1 ] && [ "$AUTO_RECOVER" -ne 1 ]; then echo "REFUSED: --max-task-attempts needs --deliver or --auto-recover" >&2; exit 2; fi
 if [ -n "$MAX_ATTEMPTS" ]; then
   case "$MAX_ATTEMPTS" in
@@ -223,6 +231,8 @@ else EXTRA+=(--variant "$VARIANT"); fi
 if [ -n "$RUN_ID" ]; then EXTRA+=(--run-id "$RUN_ID"); fi
 if [ -n "$TASK_DEADLINE" ]; then EXTRA+=(--task-deadline-utc "$TASK_DEADLINE"); fi
 if [ -n "$MAX_ATTEMPTS" ]; then EXTRA+=(--max-task-attempts "$MAX_ATTEMPTS"); fi
+if [ "$RESTORE_LOCAL" -eq 1 ]; then EXTRA+=(--restore-local); fi
+if [ "$NO_RESTORE_LOCAL" -eq 1 ]; then EXTRA+=(--no-restore-local); fi
 if [ -n "$ALLOCATION_ROUNDS" ]; then EXTRA+=(--allocation-rounds "$ALLOCATION_ROUNDS"); fi
 if [ -n "$BOOTSTRAP_MODE" ]; then EXTRA+=(--bootstrap-mode "$BOOTSTRAP_MODE"); fi
 if [ -n "$KEEP_WARM_TTL" ]; then EXTRA+=(--keep-warm-ttl "$KEEP_WARM_TTL"); fi

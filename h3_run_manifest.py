@@ -420,18 +420,28 @@ def update_run(root: Path, run_id: str, task_state: str | None = None,
         merged = {**manifest.get("artifacts", {}), **artifacts}
         # TASK-006 P1-A: delivery_state is a forward-only axis. A
         # backward move (e.g. REMOTE_UPLOAD_VERIFIED -> TEMPORARY from
-        # a stale local-state update) is refused and logged as an
-        # anomaly, never applied. Unknown states are passed through
-        # unchanged (no order to enforce against).
+        # a stale local-state update) is refused and never applied.
+        # Unknown states are passed through unchanged (no order to
+        # enforce against).
+        # v0.4.0 M040-3 (REQ-09): a stale out-of-order write is an
+        # OBSERVABLE WARNING, not a delivery anomaly — the DUAL run's
+        # worker/controller double-writer produced two false ANOMALY
+        # entries for what was only a late local-state write. The
+        # refusal still holds (the state never moves backward); only
+        # the channel changes, so a real delivery anomaly stays
+        # distinguishable. True illegal TASK_STATE moves still log
+        # ANOMALY above.
         old_delivery = (manifest.get("artifacts") or {}).get("delivery_state")
         new_delivery = artifacts.get("delivery_state")
         if old_delivery and new_delivery and old_delivery in _DELIVERY_ORDER \
                 and new_delivery in _DELIVERY_ORDER:
             if _DELIVERY_ORDER.index(new_delivery) < _DELIVERY_ORDER.index(old_delivery):
                 record_audit_event(
-                    root, run_id, "ANOMALY",
+                    root, run_id, "DELIVERY_STATE_STALE_WRITE",
                     {"detail": f"refused backward delivery_state move "
-                               f"{old_delivery} -> {new_delivery}"})
+                               f"{old_delivery} -> {new_delivery} "
+                               f"(stale write, warning only — not an ANOMALY)",
+                     "from": old_delivery, "to": new_delivery})
                 merged["delivery_state"] = old_delivery
         if merged != manifest.get("artifacts", {}):
             manifest["artifacts"] = merged

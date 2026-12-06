@@ -20,12 +20,12 @@ h3_budget.py — initialize/ledger functions; h3_controller.py — initialize_pr
 ## Reproduction
 
 1. Create two ledgers for two task ids and assert neither shares state and neither exceeds 30.0 CU.
-2. Attempt to initialise a ledger with project_budget_cu != 30.0 and assert the controller refuses.
+2. Attempt to initialise a ledger with caps that mismatch the task's authorised record and assert the controller refuses; an explicitly authorised non-default budget that matches the ledger passes (v0.4.0 M040-3).
 3. Assert no ledger file, account id, or personal identifier is ever written outside model_cache/ (gitignored).
 
 ## Acceptance
 
-Acceptance: a test proves two tasks' ledgers are independent and capped at 30.0 CU each; a scan test proves no ledger content is committable (git check-ignore). Expected impact: the 60 CU misreading class cannot recur, and no personal billing data can leak into git.
+Acceptance: a test proves two tasks' ledgers are independent and capped at each task's own authorised cap (default 30.0 CU); a scan test proves no ledger content is committable (git check-ignore). Expected impact: the 60 CU misreading class cannot recur, and no personal billing data can leak into git.
 
 ## Process
 

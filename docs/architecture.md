@@ -64,8 +64,9 @@ Stage-by-stage flow: `docs/execution_flow.md`.
    timeline). A `READY` flag file is not proof of a depot
    (`verify_ready` re-checks the Drive API, same account).
 2. **Per-task 30 CU.** Every user-initiated task gets its own ledger and
-   its own 30.00 CU envelope (ADR-001). The controller refuses
-   `--project-budget-cu` ≠ 30.0.
+   its own 30.00 CU envelope (ADR-001) by default. A different cap is
+   allowed only when explicitly authorised, and then it must match
+   the task ledger's own authorised record (v0.4.0 M040-3).
 3. **Pinned everything.** MiniMax-H3 revision
    `54472221d27c695fca9621b0c3ed52f06c4af707`, ComfyUI commit
    `61e524bdba7a4e193b45c2697f1af83c1beb86d6`, 4 model files with SHA-256,

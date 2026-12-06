@@ -376,9 +376,9 @@ class TrustedOutputPersistenceTest(unittest.TestCase):
 
 
 class DeliverRestoreFlagTest(unittest.TestCase):
-    """--deliver passes its restore flag through to the verifier, so a
-    --deliver --restore-local run can self-heal a missing local MP4
-    while a plain --deliver run stays read-only."""
+    """--deliver passes its restore flag through to the verifier.
+    v0.4.0 M040-3: execute mode restores a missing local MP4 by
+    default; --no-restore-local is the read-only probe."""
 
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -442,8 +442,17 @@ class DeliverRestoreFlagTest(unittest.TestCase):
         _, kwargs = self.verify.call_args
         self.assertTrue(kwargs.get("restore_local"))
 
-    def test_deliver_defaults_to_readonly_verifier(self):
+    def test_deliver_defaults_to_restore_in_execute_mode(self):
+        # v0.4.0 M040-3: execute mode restores a missing local MP4 by
+        # default (0 GPU / 0 CU); --no-restore-local is the read-only
+        # probe now.
         result = hc.deliver_task(self._args())
+        self.assertTrue(result["delivered"])
+        _, kwargs = self.verify.call_args
+        self.assertTrue(kwargs.get("restore_local"))
+
+    def test_deliver_no_restore_local_stays_readonly(self):
+        result = hc.deliver_task(self._args(no_restore_local=True))
         self.assertTrue(result["delivered"])
         _, kwargs = self.verify.call_args
         self.assertFalse(kwargs.get("restore_local"))

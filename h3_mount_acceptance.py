@@ -102,8 +102,14 @@ def main() -> int:
 
     if not all((args.execute, args.confirm_gpu, args.authorize_task_gpu, args.allow_g4, args.allow_a100_highmem)):
         raise RuntimeError("GPU blocked: require --execute --confirm-gpu --authorize-task-gpu --allow-g4 --allow-a100-highmem")
-    if float(args.project_budget_cu) != 30.0 or float(args.per_session_budget_cu) != 25.0:
-        raise RuntimeError("Project budget must be 30 CU, per-session 25 CU")
+    # v0.4.0 M040-3: budgets are the explicitly authorised caps
+    # (defaults 30.00/25.00 CU); they must be positive with
+    # per-session <= project. No ledger exists yet on this path, so
+    # there is no ledger record to match against here.
+    if (float(args.project_budget_cu) <= 0
+            or float(args.per_session_budget_cu) <= 0
+            or float(args.per_session_budget_cu) > float(args.project_budget_cu)):
+        raise RuntimeError("Project/per-session budgets must be positive with per-session <= project (defaults 30 CU / 25 CU)")
     if args.gpu_policy != "G4_THEN_A100_HIGHMEM":
         raise RuntimeError("gpu-policy must be G4_THEN_A100_HIGHMEM")
     if not args.drive_cache_dir.startswith("/content/drive/"):
@@ -119,7 +125,10 @@ def main() -> int:
     if not account_matches(drive, "adc"):
         raise RuntimeError("ACCOUNT_MISMATCH")
     verify_ready(drive, True, ROOT / "model_cache" / "verified_manifest.json")
-    ledger = initialize_project_budget(args.run_id)
+    ledger = initialize_project_budget(
+        args.run_id,
+        project_budget_cu=args.project_budget_cu,
+        per_session_budget_cu=args.per_session_budget_cu)
     pre = inspect()
     if pre["cu_balance"] is None:
         raise RuntimeError("Cannot parse CU balance; abort")
