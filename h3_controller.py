@@ -853,7 +853,15 @@ def _build_drive_upload_block(run_id: str, variant: str) -> dict:
 
 
 def create_run_id() -> str:
-    return "h3-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + __import__("secrets").token_hex(3)
+    # 48-bit random suffix (token_hex(6)): the old 24-bit suffix
+    # collided at queue-test wave rates — the M040-1 restart test
+    # derives ~7000-8000 run ids inside a few second-stamps (mocked
+    # sleep compresses thousands of waves into ~8 stamps), and a
+    # 24-bit suffix gives a 15-36% collision chance per run (two
+    # consecutive main-CI failures on the ac0503e merge, 6720 != 6721
+    # and 7935 != 7936, each exactly one duplicate). 48 bits drops
+    # that to ~1e-7 at the same rates (Monte Carlo verified).
+    return "h3-" + datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + __import__("secrets").token_hex(6)
 
 
 def record(data):
@@ -5073,11 +5081,17 @@ def _wait_for_session_stopped(session_id: str,
 
 
 def _fresh_run_id() -> str:
-    """A derived run_id in the established timestamped format."""
+    """A derived run_id in the established timestamped format.
+
+    48-bit random suffix (token_hex(6)): see create_run_id — the old
+    24-bit suffix collided at queue-test wave rates (two consecutive
+    main-CI failures on the ac0503e merge, each exactly one duplicate
+    run id across ~7000 waves).
+    """
     import secrets
 
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return f"h3-{stamp}-{secrets.token_hex(3)}"
+    return f"h3-{stamp}-{secrets.token_hex(6)}"
 
 
 def _deliver_resume_args(task_id: str, run_id: str) -> argparse.Namespace:
