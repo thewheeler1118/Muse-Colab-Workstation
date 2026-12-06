@@ -99,6 +99,76 @@ derives a fresh run_id. A failed delivery exits non-zero (the
 `deliver` / `run --auto-recover` command prints the JSON verdict
 first, then exits 1), so a script must not treat exit 0 as success.
 
+## Multi-spec batch, one session (v0.4.0 M040-2)
+
+Repeat `--task-spec` (one file per spec) or pass one `--batch-spec`
+(a JSON list of spec paths / inline specs). All specs are preflighted
+at 0 CU (schema, reference SHA-256, static workflow) before any GPU
+exists — a deterministic error in any spec refuses the whole batch.
+The first unfinished spec cold-starts the session; later specs are
+injected through the warm stage-2 dispatch on the SAME session, same
+ComfyUI, same watchdog, each archiving inline to Drive. A
+`TASK_COMPLETED` sub-task whose delivery still verifies is skipped,
+never re-run. Each spec keeps its own `--production-task-id` ledger
+(30.00 CU), its own RunManifest (recording the shared session id),
+and its own run id, so no spec can spend another's budget or
+attempts. When the 14400 s session lifetime runs out, the rest roll
+to a fresh GPU on the next attempt. The batch queues once (the
+M040-1 queue parameters are the batch's, not per spec's) and its
+per-spec state is durable (`model_cache/h3_batch_state_<batch>.json`,
+0600): a VM restart re-entering the same command resumes only the
+unfinished specs.
+
+## Warm-pool claim (v0.4.0 M040-2)
+
+After a run, `--keep-warm-ttl SEC` (0 = pool disabled, otherwise
+60..3600) arms a bounded warm lease instead of stopping the session.
+An over-large request is clamped to 3600 s (and to the session's
+remaining lifetime) with a requested / cap / effective three-line
+log, never a startup refusal. A later task claims the idle session
+with `--warm-claim-policy`: `attempt-anyway` (default) judges the
+claim on the CLAIMING task's own ledger remainder + live headroom +
+the session's remaining physical lifetime, so a prior task that spent
+past ~14.9 CU on A100 never blocks the claim; `strict` keeps the old
+formula (prior spend + estimate + 0.75 CU reserve ≤ 25 CU/session).
+Every claim decision is audited (`warm_claim_decision`: spent /
+estimated / reserve / decision / source / policy). On a successful
+claim the managed-session record is atomically rebound to the new
+task/run/deadline before the new watchdog starts — the DUAL
+handover death (record still named the old task, the new watchdog
+refused to start) cannot recur. A warm session needs at least 1200 s
+of remaining lifetime to be claimable (`WARM_MIN_ATTEMPT_WALL_SEC`).
+
+## Deliver self-heal (v0.4.0 M040-3)
+
+In execute mode `--deliver` restores a missing local MP4 from its
+Drive archive by default (0 CU, hash-checked, fully validated before
+it lands); `--no-restore-local` keeps the read-only probe behaviour
+and `--restore-local` forces the restore on for a probe run. A
+stale delivery-state write-back is logged as the warning
+`DELIVERY_STATE_STALE_WRITE`, never as ANOMALY — a true illegal
+task-state move still logs ANOMALY.
+
+## Standard launch templates (v0.4.0)
+
+1. **Single spec, persistent queue** — one script, one GPU, waits up
+   to 24 h for capacity:
+
+   `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task>.json --production-task-id <task_id> --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2`
+
+2. **Multi-spec batch, one session** — every spec on the GPU the
+   first spec cold-starts; the session stays warm up to 3600 s
+   afterwards for a follow-up claim:
+
+   `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --production-task-id <batch_id> --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2 --keep-warm-ttl 3600`
+
+   Replace the second `--task-spec` with `--batch-spec
+   config/<batch>.json` for a batch file. Optional tuning:
+   `--queue-deadline-utc <UTC>` (earlier than the timeout wins),
+   `--allocation-rounds 1..N|0|unlimited` (unlimited needs a queue
+   bound), `--warm-claim-policy strict|attempt-anyway` (default
+   `attempt-anyway`), `--no-restore-local`.
+
 ## Launch scheduling rules (v0.3.2 R6)
 
 Allocation order is G4 first, always (`GPU_ATTEMPT_PLAN = (G4, G4,
