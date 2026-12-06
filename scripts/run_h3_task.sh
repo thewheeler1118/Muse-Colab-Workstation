@@ -36,11 +36,21 @@
 # Forwards to: <resolved python> h3_controller.py (run | deliver) --execute
 #   --confirm-gpu --authorize-task-gpu --allow-g4 --allow-a100-highmem
 #   --fresh-inference
-#   --task-spec SPEC | --variant A|B --run-id ID --production-task-id ID [--authorize-new-task]
+#   --task-spec SPEC [--task-spec SPEC ...] | --batch-spec BATCH.json | --variant A|B
+#   --run-id ID --production-task-id ID [--authorize-new-task]
 #   [--task-deadline-utc UTC] [--auto-recover] [--max-task-attempts N]
 #   [--allocation-rounds N|0|unlimited] [--bootstrap-mode bundled|legacy]
-#   [--keep-warm-ttl SEC] [--queue-timeout-hours H] [--queue-deadline-utc UTC]
+#   [--keep-warm-ttl SEC] [--warm-claim-policy strict|attempt-anyway]
+#   [--queue-timeout-hours H] [--queue-deadline-utc UTC]
 #   [--wave-cooldown-sec SEC]
+# Multi-spec batch (v0.4.0 M040-2): repeat --task-spec, or pass one
+# --batch-spec file (a JSON list of spec paths / inline specs). The
+# batch runs on ONE GPU session; --production-task-id names the batch
+# and each spec keeps its own task_id / 30 CU ledger / RunManifest.
+# --keep-warm-ttl (v0.4.0 M040-2, REQ-07): 0 or 60..3600; a larger
+# value is clamped to 3600 (and to the session's remaining lifetime by
+# the controller) with a requested / cap / effective log, never a
+# startup refusal.
 # The controller itself enforces: 30 CU task budget, 25 CU per-session cap,
 # G4_THEN_A100_HIGHMEM policy, pinned ComfyUI commit, and (TASK-006 P0-B)
 # the noninteractive Drive download preflight before allocation. The
@@ -51,14 +61,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 REPO="$(pwd)"
-CONFIRM_LIVE=0; VARIANT=""; TASK_SPEC=""; RUN_ID=""; TASK_ID=""; AUTHORIZE_NEW_TASK=0
+CONFIRM_LIVE=0; VARIANT=""; TASK_SPECS=(); BATCH_SPEC=""; RUN_ID=""; TASK_ID=""; AUTHORIZE_NEW_TASK=0
 DELIVER=0; AUTO_RECOVER=0; MAX_ATTEMPTS=""; TASK_DEADLINE=""; ALLOCATION_ROUNDS=""; BOOTSTRAP_MODE=""; KEEP_WARM_TTL=""
+WARM_CLAIM_POLICY=""
 QUEUE_TIMEOUT_HOURS=""; QUEUE_DEADLINE=""; WAVE_COOLDOWN_SEC=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --confirm-live) CONFIRM_LIVE=1; shift ;;
     --variant) VARIANT="$2"; shift 2 ;;
-    --task-spec) TASK_SPEC="$2"; shift 2 ;;
+    --task-spec) TASK_SPECS+=("$2"); shift 2 ;;
+    --batch-spec) BATCH_SPEC="$2"; shift 2 ;;
     --run-id) RUN_ID="$2"; shift 2 ;;
     --production-task-id) TASK_ID="$2"; shift 2 ;;
     --authorize-new-task) AUTHORIZE_NEW_TASK=1; shift ;;
@@ -68,6 +80,7 @@ while [ $# -gt 0 ]; do
     --allocation-rounds) ALLOCATION_ROUNDS="$2"; shift 2 ;;
     --bootstrap-mode) BOOTSTRAP_MODE="$2"; shift 2 ;;
     --keep-warm-ttl) KEEP_WARM_TTL="$2"; shift 2 ;;
+    --warm-claim-policy) WARM_CLAIM_POLICY="$2"; shift 2 ;;
     --task-deadline-utc) TASK_DEADLINE="$2"; shift 2 ;;
     --queue-timeout-hours) QUEUE_TIMEOUT_HOURS="$2"; shift 2 ;;
     --queue-deadline-utc) QUEUE_DEADLINE="$2"; shift 2 ;;
@@ -80,8 +93,10 @@ if [ "$CONFIRM_LIVE" -ne 1 ]; then
   echo "Usage: $0 --confirm-live --production-task-id TASK (--task-spec SPEC | --variant A|B) --run-id h3-... [--deliver | --auto-recover] [--max-task-attempts N] [--task-deadline-utc UTC] [--queue-timeout-hours H] [--queue-deadline-utc UTC] [--wave-cooldown-sec SEC] [--allocation-rounds N|0|unlimited]" >&2
   exit 2
 fi
-if [ -n "$VARIANT" ] && [ -n "$TASK_SPEC" ]; then echo "REFUSED: --variant and --task-spec conflict; pass exactly one" >&2; exit 2; fi
-if [ -z "$VARIANT" ] && [ -z "$TASK_SPEC" ]; then echo "REFUSED: --task-spec <spec.json> or --variant A|B is required" >&2; exit 2; fi
+if [ -n "$VARIANT" ] && [ "${#TASK_SPECS[@]}" -gt 0 ]; then echo "REFUSED: --variant and --task-spec conflict; pass exactly one" >&2; exit 2; fi
+if [ -n "$VARIANT" ] && [ -n "$BATCH_SPEC" ]; then echo "REFUSED: --variant and --batch-spec conflict; pass exactly one" >&2; exit 2; fi
+if [ "${#TASK_SPECS[@]}" -gt 0 ] && [ -n "$BATCH_SPEC" ]; then echo "REFUSED: --task-spec and --batch-spec conflict; pass exactly one" >&2; exit 2; fi
+if [ -z "$VARIANT" ] && [ "${#TASK_SPECS[@]}" -eq 0 ] && [ -z "$BATCH_SPEC" ]; then echo "REFUSED: --task-spec <spec.json> [--task-spec ...] | --batch-spec <batch.json> | --variant A|B is required" >&2; exit 2; fi
 if [ -n "$VARIANT" ] && [ "$VARIANT" != "A" ] && [ "$VARIANT" != "B" ]; then echo "REFUSED: --variant must be A or B" >&2; exit 2; fi
 if [ "$DELIVER" -eq 1 ] && [ "$AUTO_RECOVER" -eq 1 ]; then echo "REFUSED: --deliver and --auto-recover conflict; pass at most one" >&2; exit 2; fi
 if [ -n "$MAX_ATTEMPTS" ] && [ "$DELIVER" -ne 1 ] && [ "$AUTO_RECOVER" -ne 1 ]; then echo "REFUSED: --max-task-attempts needs --deliver or --auto-recover" >&2; exit 2; fi
@@ -131,12 +146,23 @@ if [ -n "$BOOTSTRAP_MODE" ]; then
 fi
 if [ -n "$KEEP_WARM_TTL" ]; then
   case "$KEEP_WARM_TTL" in
+    ''|*[!0-9]*) echo "REFUSED: --keep-warm-ttl must be 0 or a number of seconds >= 60" >&2; exit 2 ;;
     0) ;;
-    *) if [ "$KEEP_WARM_TTL" -ge 60 ] 2>/dev/null && [ "$KEEP_WARM_TTL" -le 900 ] 2>/dev/null; then
-         :
-       else
-         echo "REFUSED: --keep-warm-ttl must be 0 or 60..900" >&2; exit 2
+    *) if [ "$KEEP_WARM_TTL" -lt 60 ] 2>/dev/null; then
+         echo "REFUSED: --keep-warm-ttl must be 0 or 60..3600" >&2; exit 2
+       elif [ "$KEEP_WARM_TTL" -gt 3600 ] 2>/dev/null; then
+         # v0.4.0 M040-2 (REQ-07): clamp, never refuse at startup.
+         echo "keep-warm-ttl requested: ${KEEP_WARM_TTL}s"
+         echo "keep-warm-ttl cap: 3600s"
+         echo "keep-warm-ttl effective: 3600s"
+         KEEP_WARM_TTL=3600
        fi ;;
+  esac
+fi
+if [ -n "$WARM_CLAIM_POLICY" ]; then
+  case "$WARM_CLAIM_POLICY" in
+    strict|attempt-anyway) ;;
+    *) echo "REFUSED: --warm-claim-policy must be strict or attempt-anyway" >&2; exit 2 ;;
   esac
 fi
 # --run-id is required for a single run; the deliver loop derives a
@@ -190,13 +216,17 @@ fi
 export COLAB_CLI_ASSIGN_RETRIES="${COLAB_CLI_ASSIGN_RETRIES:-0}"
 EXTRA=()
 if [ "$AUTHORIZE_NEW_TASK" -eq 1 ]; then EXTRA+=(--authorize-new-task); fi
-if [ -n "$TASK_SPEC" ]; then EXTRA+=(--task-spec "$TASK_SPEC"); else EXTRA+=(--variant "$VARIANT"); fi
+if [ "${#TASK_SPECS[@]}" -gt 0 ]; then
+  for _spec in "${TASK_SPECS[@]}"; do EXTRA+=(--task-spec "$_spec"); done
+elif [ -n "$BATCH_SPEC" ]; then EXTRA+=(--batch-spec "$BATCH_SPEC");
+else EXTRA+=(--variant "$VARIANT"); fi
 if [ -n "$RUN_ID" ]; then EXTRA+=(--run-id "$RUN_ID"); fi
 if [ -n "$TASK_DEADLINE" ]; then EXTRA+=(--task-deadline-utc "$TASK_DEADLINE"); fi
 if [ -n "$MAX_ATTEMPTS" ]; then EXTRA+=(--max-task-attempts "$MAX_ATTEMPTS"); fi
 if [ -n "$ALLOCATION_ROUNDS" ]; then EXTRA+=(--allocation-rounds "$ALLOCATION_ROUNDS"); fi
 if [ -n "$BOOTSTRAP_MODE" ]; then EXTRA+=(--bootstrap-mode "$BOOTSTRAP_MODE"); fi
 if [ -n "$KEEP_WARM_TTL" ]; then EXTRA+=(--keep-warm-ttl "$KEEP_WARM_TTL"); fi
+if [ -n "$WARM_CLAIM_POLICY" ]; then EXTRA+=(--warm-claim-policy "$WARM_CLAIM_POLICY"); fi
 if [ -n "$QUEUE_TIMEOUT_HOURS" ]; then EXTRA+=(--queue-timeout-hours "$QUEUE_TIMEOUT_HOURS"); fi
 if [ -n "$QUEUE_DEADLINE" ]; then EXTRA+=(--queue-deadline-utc "$QUEUE_DEADLINE"); fi
 if [ -n "$WAVE_COOLDOWN_SEC" ]; then EXTRA+=(--wave-cooldown-sec "$WAVE_COOLDOWN_SEC"); fi

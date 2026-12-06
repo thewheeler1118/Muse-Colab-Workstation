@@ -50,11 +50,35 @@ class ValidateKeepWarmTtlTest(unittest.TestCase):
     def test_bounds_are_inclusive(self):
         self.assertEqual(hc._validate_keep_warm_ttl(60), 60)
         self.assertEqual(hc._validate_keep_warm_ttl(900), 900)
+        self.assertEqual(hc._validate_keep_warm_ttl(3600), 3600)
 
     def test_out_of_range_rejected(self):
-        for bad in (1, 59, 901, 3600, -1):
+        # v0.4.0 M040-2 (REQ-07): 901..3600 are valid now, and anything
+        # above the 3600 s cap clamps instead of raising — only
+        # malformed values (1..59 s, negatives, non-integers) raise.
+        for bad in (1, 59, -1):
             with self.assertRaises(ValueError, msg=str(bad)):
                 hc._validate_keep_warm_ttl(bad)
+
+    def test_over_cap_clamps_to_3600(self):
+        self.assertEqual(hc._validate_keep_warm_ttl(7200), 3600)
+        self.assertEqual(hc._validate_keep_warm_ttl(1800), 1800)
+
+    def test_clamp_decision_reports_requested_cap_effective(self):
+        d = hc.clamp_keep_warm_ttl(7200)
+        self.assertEqual(d, {"requested": 7200, "cap": 3600,
+                             "effective": 3600, "clamped": True})
+        d = hc.clamp_keep_warm_ttl(1800)
+        self.assertEqual(d, {"requested": 1800, "cap": 3600,
+                             "effective": 1800, "clamped": False})
+        # Remaining session lifetime below the cap clamps further.
+        d = hc.clamp_keep_warm_ttl(1800, session_remaining_sec=900)
+        self.assertEqual(d, {"requested": 1800, "cap": 900,
+                             "effective": 900, "clamped": True})
+        # Under 60 s of lifetime left: the pool is effectively off.
+        d = hc.clamp_keep_warm_ttl(1800, session_remaining_sec=30)
+        self.assertEqual(d["effective"], 0)
+        self.assertIs(d["clamped"], True)
 
     def test_string_coerced_and_invalid_rejected(self):
         self.assertEqual(hc._validate_keep_warm_ttl("300"), 300)
@@ -84,6 +108,7 @@ class TryClaimWarmSessionTest(unittest.TestCase):
         self.args = _claim_args(self.manifest_file)
         self.pre = {"cu_balance": 150.0, "rate": 5.0, "sessions": []}
         self.patches = [
+            mock.patch.object(hc, "ROOT", self.root),
             mock.patch.object(hc, "_lease_registry",
                               return_value=self.registry),
             mock.patch.object(reg_mod, "current_owner_id",
@@ -97,11 +122,27 @@ class TryClaimWarmSessionTest(unittest.TestCase):
             mock.patch.object(hc, "allowed_runtime_seconds",
                               return_value=3600),
             mock.patch.object(hwd, "update_session_deadline"),
+            # The real rebind would take the managed-session state
+            # lock on the REAL state file; the claim tests own no
+            # managed record, so the stub stands in for it (the real
+            # rebind is covered by the M040-2 watchdog tests).
+            mock.patch.object(hwd, "rebind_session_task",
+                              return_value={"session_id": WARM_SID,
+                                            "production_task_id": TASK,
+                                            "run_id": RUN_ID}),
             mock.patch.object(hc, "record"),
         ]
         for p in self.patches:
             p.start()
         self.addCleanup(lambda: [p.stop() for p in reversed(self.patches)])
+
+    def _ledger(self, spent=0.0):
+        """A realistic claiming-task ledger: 30 CU budget, hard stop
+        at 132.77 + 0.14 reserve, `spent` CU already observed."""
+        return {"production_task_id": TASK, "project_budget_cu": 30.0,
+                "hard_stop_balance_cu": 132.77,
+                "max_observed_spent_cu": spent,
+                "prior_task_unbilled_reserve_cu": 0.14}
 
     def _seed_warm(self, sid=WARM_SID, comfy_ref=COMFY_REF, sha=None,
                    spent=0.1, expires=FUTURE, started_at_utc=None):
@@ -116,10 +157,17 @@ class TryClaimWarmSessionTest(unittest.TestCase):
             else self.manifest_sha,
             rate_cu_h=5.0)
 
-    def _claim(self):
+    def _claim(self, ledger=None):
         return hc._try_claim_warm_session(
-            self.args, mock.Mock(), {}, self.root, self.pre,
-            time.monotonic())
+            self.args, mock.Mock(),
+            self._ledger() if ledger is None else ledger,
+            self.root, self.pre, time.monotonic())
+
+    def _audit_decisions(self):
+        import h3_run_manifest as rm
+
+        return [e for e in rm.read_audit_log(self.root, RUN_ID)
+                if e.get("event") == "warm_claim_decision"]
 
     def test_no_warm_leases_returns_none(self):
         self.assertIsNone(self._claim())
@@ -154,8 +202,49 @@ class TryClaimWarmSessionTest(unittest.TestCase):
         self.assertIsNone(self._claim())
 
     def test_budget_gate_returns_none(self):
+        # v0.4.0 M040-2 (REQ-08): under the default attempt-anyway
+        # policy the OLD gate (prior spend 24.5 + est 1.67 + 0.75 >
+        # 25 CU) no longer blocks — the claim goes through on B's own
+        # ledger (30 CU remainder, live headroom ~17 CU) and the
+        # override is written to the audit log.
         self._seed_warm(spent=24.5)
+        claim = self._claim()
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim["session"], WARM_SID)
+        decisions = self._audit_decisions()
+        self.assertTrue(any(
+            d["detail"].get("decision") == "allowed"
+            and d["detail"].get("decision_source") == "attempt-anyway_override"
+            and d["detail"].get("session_spent_cu") == 24.5
+            for d in decisions),
+            f"override audit event missing: {decisions}")
+
+    def test_budget_gate_strict_policy_returns_none(self):
+        # The same 24.5 CU prior spend DOES block under --warm-claim-
+        # policy strict (the old v0.3.0 M4 arithmetic gate), with a
+        # readable denial in the audit log.
+        self._seed_warm(spent=24.5)
+        self.args.warm_claim_policy = "strict"
         self.assertIsNone(self._claim())
+        decisions = self._audit_decisions()
+        self.assertTrue(any(
+            d["detail"].get("decision") == "denied"
+            and d["detail"].get("decision_source") == "strict_session_budget"
+            for d in decisions),
+            f"strict denial audit event missing: {decisions}")
+
+    def test_budget_gate_own_ledger_exhausted_returns_none(self):
+        # attempt-anyway still refuses when the CLAIMING task's own
+        # ledger cannot cover the estimate + reserve (B spent 29.5 of
+        # its own 30 CU): the gate moved, it did not disappear.
+        self._seed_warm(spent=24.5)
+        self.assertIsNone(self._claim(ledger=self._ledger(spent=29.5)))
+        decisions = self._audit_decisions()
+        self.assertTrue(any(
+            d["detail"].get("decision") == "denied"
+            and d["detail"].get("decision_source") == "b_own_ledger"
+            for d in decisions),
+            f"b_own_ledger denial audit event missing: {decisions}")
 
     def test_session_not_active_returns_none(self):
         self._seed_warm()

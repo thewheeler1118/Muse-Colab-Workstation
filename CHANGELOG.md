@@ -48,6 +48,59 @@
   0.75 CU cleanup reserve, 14400 s cap, TaskLock, tri-state shutdown,
   and the v0.3.1 P0-B strict session pre-registration are unchanged.
 
+### M040-2 — Native same-session multi-spec batch + warm-pool claim fixes (REQ-06/07/08)
+
+- Task A: `deliver`, `scripts/run_h3_task.sh`, and the Muse adapter
+  accept one or more `--task-spec` (repeatable) or one `--batch-spec`
+  (a JSON list of spec paths / inline specs). All specs are
+  preflighted at 0 CU (schema, reference SHA-256, static workflow)
+  before any GPU exists; a deterministic error in any spec refuses
+  the whole batch. A TASK_COMPLETED sub-task whose delivery still
+  verifies is skipped, never re-run. One GPU session runs the whole
+  batch: the first unfinished spec cold-starts it, later specs are
+  injected through the warm stage-2 dispatch on the same session,
+  same ComfyUI, same watchdog, each archiving inline to Drive; when
+  the 14400 s lifetime runs out the rest roll to a fresh GPU on the
+  next attempt. Each spec keeps its own task_id ledger (30.00 CU),
+  its own RunManifest (which now records the shared session id), and
+  its own run id. The batch queues once (M040-1 parameters reused)
+  and its per-spec state is durable
+  (`model_cache/h3_batch_state_<batch>.json`, 0600), so a VM restart
+  re-entering the same command resumes the unfinished specs.
+- Task B-1 (REQ-06): `h3_session_watchdog.py` gains atomic
+  `rebind_session_task(session_id, production_task_id, run_id,
+  deadline_utc)` (one load-modify-save under the state lock, plus a
+  `rebind` CLI subcommand). A claim now rebinds the managed record
+  to B before B's watchdog starts — the DUAL handover death (record
+  still named A, B's `watch()` exited 1) cannot recur. A first
+  readiness failure retries the watchdog in place; a final handover
+  failure releases to a cold allocation without counting against B's
+  `gpu_execution_attempts`, and the claim is only counted once
+  readiness passes.
+- Task B-2 (REQ-08): the 14.9 CU cross-task fee gate is gone.
+  `WARM_MIN_ATTEMPT_WALL_SEC = 1200` (20 min, the true warm-start
+  wall time, not the 2400 s cold start). Under the default
+  `attempt-anyway` policy (`--warm-claim-policy strict` keeps the old
+  formula) the claim is judged on B's own ledger remainder + live
+  headroom + the session's remaining physical lifetime — even when A
+  spent > 14.9 CU on A100, B claims if its own budget and the session
+  allow it. Every claim decision is audited (`warm_claim_decision`:
+  spent / estimated / reserve / decision / source / policy).
+- Task B-3 (REQ-07): `WARM_TTL_MAX_SEC` 900 → 3600 (60 min). An
+  over-large `--keep-warm-ttl` is clamped to the compliant maximum
+  (and to the session's remaining lifetime) with a requested / cap /
+  effective three-line log, never a startup refusal; 1..59 s and
+  non-integers still refuse.
+- Two code defects found by the new tests and fixed in this module:
+  the batch prologue never set `args._task_spec`, so the cold
+  bootstrap's `resolve_optional_spec` refused a multi-spec run; and
+  only the first spec's manifest recorded the session id (later
+  specs' manifests had `session_id == ""`, invisible to resume /
+  `_promote_batch_completed`). The outer-finally terminal manifest
+  write no longer attempts a backward `DRIVE_VERIFIED` →
+  `GPU_STOP_CONFIRMED` move for an inline-archived batch spec (it
+  records only the confirmed stop, so no spurious ANOMALY).
+
 ## v0.3.2 — Delivery Correctness, De-identification & G4 Fast Fallback (TASK-RELEASE-V032, Issue #21)
 
 Release status: `V032_RELEASE_PUBLISHED` / `OFFLINE_VERIFIED`
