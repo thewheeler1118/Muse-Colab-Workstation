@@ -48,7 +48,7 @@ instead of a single `run`:
 `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task>.json --production-task-id <task_id> [--task-deadline-utc <UTC>] [--max-task-attempts 2]`
 
 or equivalently `run --auto-recover` with a `--run-id` for attempt 1
-(default `--max-task-attempts 2`, hard cap 3). The loop, inside the
+(default `--max-task-attempts 2`, hard cap 10). The loop, inside the
 same TaskLock and 30 CU envelope, in order:
 
 1. Reuses a `TASK_COMPLETED` run (0 CU) after re-verifying its Drive
@@ -59,12 +59,37 @@ same TaskLock and 30 CU envelope, in order:
 3. Resumes a non-terminal in-flight run (`_resume_run` takeover).
 4. Only then, and only if the previous run is `FAILED` with its GPU
    session confirmed `STOPPED` by the three-state query, the remaining
-   budget covers a full minimal run + cleanup reserve, and time to the
-   deadline suffices, starts a controlled new attempt with a derived
-   run_id. An `ACTIVE` or `UNKNOWN` old session strictly blocks a
+   budget covers a full minimal run + cleanup reserve, and the queue
+   deadline has not passed, starts a controlled new attempt with a
+   derived run_id. An `ACTIVE` or `UNKNOWN` old session strictly blocks a
    second GPU. Deterministic errors (illegal spec, SHA-256 mismatch,
    403, ACCOUNT_MISMATCH, budget exhausted) fail closed immediately —
    never retried.
+
+## Persistent queueing (v0.4.0 M040-1)
+
+When no GPU is available, `deliver` waits instead of giving up after
+one wave: `--queue-timeout-hours` (default 24, 0 = unbounded, bounded
+only by the 30 CU budget and an explicit cancellation) or
+`--queue-deadline-utc` bounds the wait — the earlier wins when both
+are given. Waves are separated by `--wave-cooldown-sec` (default 600 s
+±15% jitter). `--allocation-rounds` takes 1..N, 0 or `unlimited`
+(unlimited needs a queue bound). The task `--task-deadline-utc`
+(metric deadline) no longer refuses a queued task, and the 2700 s
+new-attempt margin no longer applies before a GPU is held; the
+single-session 14400 s lifetime cap still bounds a run once it holds
+a GPU. Queue state survives a VM restart: re-entering the same
+command with the same `--production-task-id` resumes the queue
+(wave number and cumulative counts intact, no duplicate run) — the
+stored queue deadline is inherited when no explicit queue flag is
+given. Per-wave results land in
+`model_cache/h3_queue_metrics_<task>.jsonl` and the current state in
+`model_cache/h3_queue_state_<task>.json`; the ledger records
+`queue_deadline_utc` (waiting) and `session_deadline_utc` (in-flight)
+as separate fields. Three counts are kept apart in every verdict:
+`allocation_attempts_0cu` (probes that never got a billable machine),
+`gpu_execution_attempts` (runs that obtained a GPU), and
+`invocation_attempts` (attempts started by this call).
 
 An idle machine (no active sessions, live rate 0) is normal: the new
 attempt's wall time is estimated at the conservative `--max-rate-cu-h`

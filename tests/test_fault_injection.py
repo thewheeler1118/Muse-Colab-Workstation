@@ -559,7 +559,19 @@ class ChainHarness:
                            self.sha)
 
     def assert_ledger_unchanged(self):
-        self.t.assertEqual(self.ledger_path.read_bytes(), self.ledger_bytes)
+        # v0.4.0 M040-1: the allocator annotates the ledger with the
+        # queue cutoff (queue_deadline_utc, deliver only) and the
+        # in-flight session cutoff (session_deadline_utc) — both are
+        # annotations, not budget changes. The budget fields must still
+        # be identical; only those two annotations (and the stamp) may
+        # differ.
+        before = json.loads(self.ledger_bytes.decode("utf-8"))
+        after = json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        for doc in (before, after):
+            doc.pop("queue_deadline_utc", None)
+            doc.pop("session_deadline_utc", None)
+            doc.pop("updated_at_utc", None)
+        self.t.assertEqual(after, before)
 
     def assert_allocations(self, n):
         self.t.assertEqual(len(self.allocate_ids), n)

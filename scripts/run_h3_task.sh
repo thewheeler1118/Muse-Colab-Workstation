@@ -15,10 +15,15 @@
 # Task-level supervised delivery (TASK-008): --deliver (or run with
 #   --auto-recover) runs the deliver loop instead of a single attempt:
 #   it reuses a delivered run, recovers an archive-only run, resumes an
-#   in-flight run, and only behind the budget/session/deadline gates
+#   in-flight run, and only behind the budget/session gates
 #   starts a controlled new attempt (default --max-task-attempts 2,
-#   max 3). --run-id is optional there (a fresh id is derived per
-#   attempt); --task-deadline-utc bounds new attempts.
+#   max 10). --run-id is optional there (a fresh id is derived per
+#   attempt); --task-deadline-utc is the metric deadline and no longer
+#   bounds queueing. v0.4.0 M040-1 queueing: --deliver waits for a GPU
+#   until --queue-timeout-hours (default 24, 0 = unbounded) or
+#   --queue-deadline-utc, in waves separated by --wave-cooldown-sec
+#   (default 600 s ±15%); --allocation-rounds takes 1..N, 0 or
+#   "unlimited" (unlimited needs a queue bound).
 #
 # Interpreter resolution (TASK-007.1, fix 1): the script resolves the
 # production interpreter itself — prefer $REPO/.venv-colab-cli/bin/python
@@ -33,8 +38,9 @@
 #   --fresh-inference
 #   --task-spec SPEC | --variant A|B --run-id ID --production-task-id ID [--authorize-new-task]
 #   [--task-deadline-utc UTC] [--auto-recover] [--max-task-attempts N]
-#   [--allocation-rounds N] [--bootstrap-mode bundled|legacy]
-#   [--keep-warm-ttl SEC]
+#   [--allocation-rounds N|0|unlimited] [--bootstrap-mode bundled|legacy]
+#   [--keep-warm-ttl SEC] [--queue-timeout-hours H] [--queue-deadline-utc UTC]
+#   [--wave-cooldown-sec SEC]
 # The controller itself enforces: 30 CU task budget, 25 CU per-session cap,
 # G4_THEN_A100_HIGHMEM policy, pinned ComfyUI commit, and (TASK-006 P0-B)
 # the noninteractive Drive download preflight before allocation. The
@@ -47,6 +53,7 @@ cd "$(dirname "$0")/.."
 REPO="$(pwd)"
 CONFIRM_LIVE=0; VARIANT=""; TASK_SPEC=""; RUN_ID=""; TASK_ID=""; AUTHORIZE_NEW_TASK=0
 DELIVER=0; AUTO_RECOVER=0; MAX_ATTEMPTS=""; TASK_DEADLINE=""; ALLOCATION_ROUNDS=""; BOOTSTRAP_MODE=""; KEEP_WARM_TTL=""
+QUEUE_TIMEOUT_HOURS=""; QUEUE_DEADLINE=""; WAVE_COOLDOWN_SEC=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --confirm-live) CONFIRM_LIVE=1; shift ;;
@@ -62,12 +69,15 @@ while [ $# -gt 0 ]; do
     --bootstrap-mode) BOOTSTRAP_MODE="$2"; shift 2 ;;
     --keep-warm-ttl) KEEP_WARM_TTL="$2"; shift 2 ;;
     --task-deadline-utc) TASK_DEADLINE="$2"; shift 2 ;;
+    --queue-timeout-hours) QUEUE_TIMEOUT_HOURS="$2"; shift 2 ;;
+    --queue-deadline-utc) QUEUE_DEADLINE="$2"; shift 2 ;;
+    --wave-cooldown-sec) WAVE_COOLDOWN_SEC="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 if [ "$CONFIRM_LIVE" -ne 1 ]; then
   echo "REFUSED: run_h3_task.sh requires --confirm-live. This creates a paid GPU session." >&2
-  echo "Usage: $0 --confirm-live --production-task-id TASK (--task-spec SPEC | --variant A|B) --run-id h3-... [--deliver | --auto-recover] [--max-task-attempts N] [--task-deadline-utc UTC]" >&2
+  echo "Usage: $0 --confirm-live --production-task-id TASK (--task-spec SPEC | --variant A|B) --run-id h3-... [--deliver | --auto-recover] [--max-task-attempts N] [--task-deadline-utc UTC] [--queue-timeout-hours H] [--queue-deadline-utc UTC] [--wave-cooldown-sec SEC] [--allocation-rounds N|0|unlimited]" >&2
   exit 2
 fi
 if [ -n "$VARIANT" ] && [ -n "$TASK_SPEC" ]; then echo "REFUSED: --variant and --task-spec conflict; pass exactly one" >&2; exit 2; fi
@@ -77,14 +87,40 @@ if [ "$DELIVER" -eq 1 ] && [ "$AUTO_RECOVER" -eq 1 ]; then echo "REFUSED: --deli
 if [ -n "$MAX_ATTEMPTS" ] && [ "$DELIVER" -ne 1 ] && [ "$AUTO_RECOVER" -ne 1 ]; then echo "REFUSED: --max-task-attempts needs --deliver or --auto-recover" >&2; exit 2; fi
 if [ -n "$MAX_ATTEMPTS" ]; then
   case "$MAX_ATTEMPTS" in
-    1|2|3) ;;
-    *) echo "REFUSED: --max-task-attempts must be 1, 2 or 3" >&2; exit 2 ;;
+    1|2|3|4|5|6|7|8|9|10) ;;
+    *) echo "REFUSED: --max-task-attempts must be 1..10" >&2; exit 2 ;;
   esac
 fi
 if [ -n "$ALLOCATION_ROUNDS" ]; then
   case "$ALLOCATION_ROUNDS" in
-    1|2|3|4|5) ;;
-    *) echo "REFUSED: --allocation-rounds must be 1, 2, 3, 4 or 5" >&2; exit 2 ;;
+    unlimited|0) ;;
+    *) case "$ALLOCATION_ROUNDS" in
+         ''|*[!0-9]*|0*) echo "REFUSED: --allocation-rounds must be 1..N, 0 or unlimited" >&2; exit 2 ;;
+       esac ;;
+  esac
+fi
+# v0.4.0 M040-1: queue flags need --deliver or --auto-recover, like
+# --max-task-attempts: a raw single run does not queue.
+if [ -n "$QUEUE_TIMEOUT_HOURS" ] && [ "$DELIVER" -ne 1 ] && [ "$AUTO_RECOVER" -ne 1 ]; then echo "REFUSED: --queue-timeout-hours needs --deliver or --auto-recover" >&2; exit 2; fi
+if [ -n "$QUEUE_DEADLINE" ] && [ "$DELIVER" -ne 1 ] && [ "$AUTO_RECOVER" -ne 1 ]; then echo "REFUSED: --queue-deadline-utc needs --deliver or --auto-recover" >&2; exit 2; fi
+if [ -n "$WAVE_COOLDOWN_SEC" ] && [ "$DELIVER" -ne 1 ] && [ "$AUTO_RECOVER" -ne 1 ]; then echo "REFUSED: --wave-cooldown-sec needs --deliver or --auto-recover" >&2; exit 2; fi
+if [ -n "$QUEUE_TIMEOUT_HOURS" ]; then
+  case "$QUEUE_TIMEOUT_HOURS" in
+    0|0.0) ;;
+    ''|*[!0-9.]*|.*|*..*|.) echo "REFUSED: --queue-timeout-hours must be 0 or a positive number of hours" >&2; exit 2 ;;
+    *) if [ "$(echo "$QUEUE_TIMEOUT_HOURS" | awk '{print ($1 > 0)}')" != "1" ]; then echo "REFUSED: --queue-timeout-hours must be 0 or a positive number of hours" >&2; exit 2; fi ;;
+  esac
+fi
+if [ -n "$QUEUE_DEADLINE" ]; then
+  case "$QUEUE_DEADLINE" in
+    ????-??-??T??:??:??Z) ;;
+    *) echo "REFUSED: --queue-deadline-utc must be UTC YYYY-MM-DDTHH:MM:SSZ" >&2; exit 2 ;;
+  esac
+fi
+if [ -n "$WAVE_COOLDOWN_SEC" ]; then
+  case "$WAVE_COOLDOWN_SEC" in
+    ''|*[!0-9]*) echo "REFUSED: --wave-cooldown-sec must be 60..3600" >&2; exit 2 ;;
+    *) if [ "$WAVE_COOLDOWN_SEC" -lt 60 ] 2>/dev/null || [ "$WAVE_COOLDOWN_SEC" -gt 3600 ] 2>/dev/null; then echo "REFUSED: --wave-cooldown-sec must be 60..3600" >&2; exit 2; fi ;;
   esac
 fi
 if [ -n "$BOOTSTRAP_MODE" ]; then
@@ -161,6 +197,9 @@ if [ -n "$MAX_ATTEMPTS" ]; then EXTRA+=(--max-task-attempts "$MAX_ATTEMPTS"); fi
 if [ -n "$ALLOCATION_ROUNDS" ]; then EXTRA+=(--allocation-rounds "$ALLOCATION_ROUNDS"); fi
 if [ -n "$BOOTSTRAP_MODE" ]; then EXTRA+=(--bootstrap-mode "$BOOTSTRAP_MODE"); fi
 if [ -n "$KEEP_WARM_TTL" ]; then EXTRA+=(--keep-warm-ttl "$KEEP_WARM_TTL"); fi
+if [ -n "$QUEUE_TIMEOUT_HOURS" ]; then EXTRA+=(--queue-timeout-hours "$QUEUE_TIMEOUT_HOURS"); fi
+if [ -n "$QUEUE_DEADLINE" ]; then EXTRA+=(--queue-deadline-utc "$QUEUE_DEADLINE"); fi
+if [ -n "$WAVE_COOLDOWN_SEC" ]; then EXTRA+=(--wave-cooldown-sec "$WAVE_COOLDOWN_SEC"); fi
 if [ "$DELIVER" -eq 1 ]; then
   exec "$PY" h3_controller.py deliver --execute --confirm-gpu --authorize-task-gpu --allow-g4 --allow-a100-highmem --fresh-inference --production-task-id "$TASK_ID" "${EXTRA[@]}"
 fi

@@ -18,7 +18,9 @@ import argparse
 import datetime
 import functools
 import json
+import math
 import os
+import random
 import shutil
 import ssl
 import subprocess
@@ -3784,37 +3786,202 @@ def run_variant(args) -> dict:
 # ---------------------------------------------------------------------------
 
 DEFAULT_MAX_TASK_ATTEMPTS = 2
-MAX_TASK_ATTEMPTS_LIMIT = 3
+MAX_TASK_ATTEMPTS_LIMIT = 10
+# v0.4.0 M040-1 (REQ-01/02/11/13): persistent queueing for GPU capacity.
+# A deliver / --auto-recover run waits for a GPU instead of giving up
+# after one wave of attempts. The queue is bounded by a queue deadline
+# (default 24 h) and the 30 CU budget, never by the task (metric)
+# deadline or the 2700 s new-attempt margin — those only ever bound a
+# run that already holds a GPU. The single-session 14400 s lifetime cap
+# (MAX_SESSION_SECONDS) is untouched: it bounds an in-flight session,
+# never the queue.
+DEFAULT_QUEUE_TIMEOUT_HOURS = 24.0
+WAVE_COOLDOWN_DEFAULT_SEC = 600
+WAVE_COOLDOWN_MIN_SEC = 60
+WAVE_COOLDOWN_MAX_SEC = 3600
+WAVE_COOLDOWN_JITTER = 0.15
+QUEUE_GUARD_ITERATIONS = 100000
+QUEUE_STATE_SCHEMA_VERSION = 1
 # v0.3.0 M1: elastic backoff rounds for GPU allocation. A deliver /
 # --auto-recover run retries capacity failures across rounds (default 3);
 # a raw single run does not (default 1). --allocation-rounds overrides
-# either (1..5).
+# either (1..N, or 0 / "unlimited" for continuous queueing).
 DEFAULT_ALLOCATION_ROUNDS_DELIVER = 3
 DEFAULT_ALLOCATION_ROUNDS_RUN = 1
-MAX_ALLOCATION_ROUNDS = 5
 # Backoff sleep indirection: tests patch hc.sleep_fn instead of sleeping.
 sleep_fn = time.sleep
 
 
-def resolve_allocation_rounds(args) -> int:
-    """Resolve --allocation-rounds for one run (v0.3.0 M1).
+def resolve_allocation_rounds(args) -> int | None:
+    """Resolve --allocation-rounds for one run (v0.3.0 M1, v0.4.0 M040-1).
 
-    An explicit value must be an integer 1..MAX_ALLOCATION_ROUNDS.
-    Otherwise deliver / --auto-recover default to
-    DEFAULT_ALLOCATION_ROUNDS_DELIVER and a raw run to
-    DEFAULT_ALLOCATION_ROUNDS_RUN."""
+    Returns an int (any positive number of rounds — the old
+    MAX_ALLOCATION_ROUNDS = 5 hard cap is removed) or None for
+    unlimited queueing (0 or the string "unlimited"). An explicit
+    value must be an integer >= 1, 0, or "unlimited" (a numeric string
+    is accepted, as argparse passes strings). Otherwise deliver /
+    --auto-recover default to DEFAULT_ALLOCATION_ROUNDS_DELIVER and a
+    raw run to DEFAULT_ALLOCATION_ROUNDS_RUN. Unlimited rounds without
+    a queue deadline are refused later, in _run_variant_inner: an
+    unbounded raw run must never spin forever."""
     raw = getattr(args, "allocation_rounds", None)
     if raw is None:
         if getattr(args, "action", None) == "deliver" or getattr(args, "auto_recover", False):
             return DEFAULT_ALLOCATION_ROUNDS_DELIVER
         return DEFAULT_ALLOCATION_ROUNDS_RUN
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"--allocation-rounds must be an integer >= 1, 0, or "
+            f"'unlimited', got {raw!r}")
+    if isinstance(raw, str):
+        if raw.strip().lower() == "unlimited":
+            return None
+        try:
+            raw = int(raw.strip())
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"--allocation-rounds must be an integer >= 1, 0, or "
+                f"'unlimited', got {raw!r}") from None
+    if isinstance(raw, float):
+        if not raw.is_integer():
+            raise ValueError(
+                f"--allocation-rounds must be an integer >= 1, 0, or "
+                f"'unlimited', got {raw!r}")
+        raw = int(raw)
     try:
         rounds = int(raw)
     except (TypeError, ValueError):
-        raise ValueError(f"--allocation-rounds must be an integer 1..{MAX_ALLOCATION_ROUNDS}, got {raw!r}") from None
-    if not 1 <= rounds <= MAX_ALLOCATION_ROUNDS:
-        raise ValueError(f"--allocation-rounds must be 1..{MAX_ALLOCATION_ROUNDS}, got {rounds}")
+        raise ValueError(
+            f"--allocation-rounds must be an integer >= 1, 0, or "
+            f"'unlimited', got {raw!r}") from None
+    if rounds == 0:
+        return None
+    if rounds < 1:
+        raise ValueError(
+            f"--allocation-rounds must be an integer >= 1, 0, or "
+            f"'unlimited', got {raw!r}")
     return rounds
+
+
+def resolve_queue_timeout_hours(args) -> float | None:
+    """Validate --queue-timeout-hours (v0.4.0 M040-1).
+
+    Returns None when not given, 0.0 for an unbounded queue (bounded
+    only by the 30 CU budget and an explicit cancellation), or a finite
+    positive number of hours. Anything else raises ValueError — a queue
+    length must never be silently repaired."""
+    raw = getattr(args, "queue_timeout_hours", None)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(
+            "--queue-timeout-hours must be a number (0 = queue without "
+            f"a time limit), got {raw!r}")
+    try:
+        hours = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "--queue-timeout-hours must be a number (0 = queue without "
+            f"a time limit), got {raw!r}") from None
+    if math.isnan(hours) or math.isinf(hours) or hours < 0:
+        raise ValueError(
+            "--queue-timeout-hours must be 0 or a positive number of "
+            f"hours, got {raw!r}")
+    return hours
+
+
+def resolve_queue_deadline(args, *, now: datetime.datetime | None = None,
+                           default_hours: float | None = None) -> str | None:
+    """Effective queue deadline (UTC YYYY-MM-DDTHH:MM:SSZ) or None for
+    an unbounded queue (v0.4.0 M040-1).
+
+    --queue-timeout-hours and --queue-deadline-utc combine: each, when
+    given, contributes a candidate deadline and the earlier one wins;
+    --queue-timeout-hours 0 contributes no candidate (infinite). A
+    candidate already in the past is a conflict and raises ValueError —
+    a queue that is over before it starts must never silently run as
+    unbounded. With neither given, default_hours (deliver: 24.0)
+    applies; with default_hours None too, there is no queue deadline.
+    """
+    now_dt = now or datetime.datetime.now(datetime.timezone.utc)
+    candidates: list[datetime.datetime] = []
+    hours = resolve_queue_timeout_hours(args)
+    if hours is not None and hours > 0:
+        candidates.append(now_dt + datetime.timedelta(hours=hours))
+    raw_deadline = getattr(args, "queue_deadline_utc", "") or ""
+    if str(raw_deadline).strip() != "":
+        try:
+            explicit = parse_task_deadline(raw_deadline)
+        except ValueError:
+            raise ValueError(
+                f"queue deadline {str(raw_deadline).strip()!r} is not a UTC "
+                "timestamp (expected YYYY-MM-DDTHH:MM:SSZ)") from None
+        explicit_dt = datetime.datetime.strptime(
+            explicit, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        candidates.append(explicit_dt)
+    if not candidates and default_hours is not None and default_hours > 0:
+        candidates.append(now_dt + datetime.timedelta(hours=default_hours))
+    if not candidates:
+        return None
+    effective = min(candidates)
+    if effective <= now_dt:
+        raise ValueError(
+            "queue deadline "
+            f"{effective.strftime('%Y-%m-%dT%H:%M:%SZ')} is already in the "
+            "past; refusing to queue")
+    return effective.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_wave_cooldown_sec(args) -> int:
+    """Validate --wave-cooldown-sec (v0.4.0 M040-1): an integer
+    60..3600 s, default 600. Raises ValueError otherwise."""
+    raw = getattr(args, "wave_cooldown_sec", None)
+    if raw is None:
+        return WAVE_COOLDOWN_DEFAULT_SEC
+    if isinstance(raw, bool):
+        raise ValueError(
+            "--wave-cooldown-sec must be an integer "
+            f"{WAVE_COOLDOWN_MIN_SEC}..{WAVE_COOLDOWN_MAX_SEC}, got {raw!r}")
+    if isinstance(raw, float):
+        if not raw.is_integer():
+            raise ValueError(
+                "--wave-cooldown-sec must be an integer "
+                f"{WAVE_COOLDOWN_MIN_SEC}..{WAVE_COOLDOWN_MAX_SEC}, got {raw!r}")
+        raw = int(raw)
+    try:
+        sec = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "--wave-cooldown-sec must be an integer "
+            f"{WAVE_COOLDOWN_MIN_SEC}..{WAVE_COOLDOWN_MAX_SEC}, got {raw!r}") from None
+    if not WAVE_COOLDOWN_MIN_SEC <= sec <= WAVE_COOLDOWN_MAX_SEC:
+        raise ValueError(
+            "--wave-cooldown-sec must be an integer "
+            f"{WAVE_COOLDOWN_MIN_SEC}..{WAVE_COOLDOWN_MAX_SEC}, got {sec}")
+    return sec
+
+
+def compute_wave_cooldown(base_sec: int, *, jitter_fn=None) -> float:
+    """Steady inter-wave cooldown with ±15% jitter (v0.4.0 M040-1).
+
+    A fixed 600 s cadence would synchronise retries against Google's
+    /tun/m/assign rate control; the jitter spreads waves. ``jitter_fn``
+    returns the multiplicative factor (injectable for deterministic
+    tests); production draws uniform(0.85, 1.15)."""
+    if jitter_fn is not None:
+        factor = float(jitter_fn())
+    else:
+        factor = random.uniform(1.0 - WAVE_COOLDOWN_JITTER,
+                                1.0 + WAVE_COOLDOWN_JITTER)
+    return round(max(0.0, float(base_sec) * factor), 3)
+
+
+def _queue_sleep(args, seconds: float) -> None:
+    """Inter-wave cooldown sleep: an injected args.sleep_fn wins (the
+    fault-injection harness passes one); otherwise time.sleep, which
+    the deliver tests patch. Never sleeps a negative duration."""
+    fn = getattr(args, "sleep_fn", None) or time.sleep
+    fn(max(0.0, float(seconds)))
 # Minimum viable wall time for a fresh attempt (40 min): model restore
 # plus ~22 min inference plus download/stop margin. The actual wall is
 # whatever allowed_runtime_seconds() grants from the live rate and the
@@ -3911,18 +4078,65 @@ def _task_runs(root: Path, production_task_id: str) -> list[dict]:
             if m.get("production_task_id") == production_task_id]
 
 
+def _stage_reached_gpu(stage, allocated_index: int) -> bool:
+    """True when a manifest stage proves the run obtained a GPU.
+
+    A stage at or beyond GPU_ALLOCATED proves it. A missing or unknown
+    stage proves nothing either way, so the run counts (fail-closed:
+    an unverifiable run must not be undercounted).
+    """
+    from h3_run_manifest import TASK_STAGES
+
+    if stage is None or stage not in TASK_STAGES:
+        return True
+    return TASK_STAGES.index(stage) >= allocated_index
+
+
 def _attempts_used(task_id: str) -> int:
-    """GPU attempts already spent on this task: runs with verified
-    allocation evidence. Evidence is a manifest session_id OR a lease
-    registry record for (run_id, task_id) — the second source is what
-    TASK-HOTFIX-016 P0-B adds: a run whose manifest lost its session id
-    (the v0.3.0 allocation window) still spent its attempt. One run
-    counts once no matter how many G4 -> G4 -> A100 rounds it ran; a
-    run that never reached allocation counts zero. An unreadable lease
-    registry raises: the count cannot be certified, so the attempt must
-    not be undercounted by silently falling back to manifests only."""
+    """GPU attempts actually spent on this task: runs that obtained a GPU.
+
+    A run counts only with verified allocation evidence: its durable
+    manifest records last_verified_stage at or beyond GPU_ALLOCATED
+    (the stage the controller sets, strictly, only after `colab new`
+    returns successfully), or its lease-registry record was finalised
+    post-allocation (deadline_final, set only by the post-allocation
+    deadline update). A run that only pre-registered a session id and
+    then failed allocation (capacity / auth / transport) never reached
+    GPU_ALLOCATED, its lease was never finalised, and it counts zero —
+    this is the task-book rule that a 0-GPU抢卡 failure is not a real
+    GPU execution attempt (user order 2026-12-05 14:19 UTC, cancelling
+    the attempt limit for TASK-LIVE-E2E-016-DUAL; the old "core code
+    frozen" rule is overridden by that order for this change).
+
+    The two sources stay complementary, as before: the manifest is
+    authoritative when present; a finalised lease counts a run whose
+    manifest was lost. One run counts once no matter how many
+    G4 -> G4 -> A100 rounds it ran; a run that never reached allocation
+    counts zero. An unreadable lease registry raises: the count cannot
+    be certified, so the attempt must not be undercounted by silently
+    falling back to manifests only.
+
+    v0.4.0 M040-1 exclusion: a warm-pool claim whose handover failed
+    before the local watchdog became ready (WARM_HANDOVER_FAILED audit
+    event) counts zero — the session was already counted under the run
+    that first obtained it, and this run never executed. A cold run
+    that fails at watchdog startup still counts: its GPU was obtained
+    and billed (see the "拿到 GPU 后在模型就绪前失败" rule).
+
+    Residual (documented, bounded by the resume / live-session gates):
+    a controller death in the instant between `colab new` succeeding
+    and the GPU_ALLOCATED manifest write would leave a run that
+    obtained a GPU uncounted; that run is non-terminal, so the next
+    deliver resumes it (and the live-session checks refuse a second GPU
+    on top of it) instead of starting a new attempt.
+    """
+    from h3_run_manifest import TASK_STAGES
+
+    allocated_index = TASK_STAGES.index("GPU_ALLOCATED")
     counted = {m["run_id"] for m in _task_runs(ROOT, task_id)
-               if m.get("session_id")}
+               if m.get("run_id")
+               and _stage_reached_gpu(m.get("last_verified_stage"),
+                                      allocated_index)}
     try:
         registry = _lease_registry()
         leases = registry.list_leases()
@@ -3931,9 +4145,176 @@ def _attempts_used(task_id: str) -> int:
             f"cannot certify attempt count for task {task_id}: lease "
             f"registry unreadable: {e}") from e
     for lease in leases:
-        if lease.get("production_task_id") == task_id and lease.get("run_id"):
+        if (lease.get("production_task_id") == task_id
+                and lease.get("run_id") and lease.get("deadline_final")):
             counted.add(lease["run_id"])
+    # v0.4.0 M040-1: a warm-pool claim that failed handover before the
+    # local watchdog was ready never executed — it counts zero on
+    # either source (the session was already counted under the run
+    # that first obtained it).
+    counted = {run_id for run_id in counted
+               if not _warm_handover_failed(run_id)}
     return len(counted)
+
+
+def _warm_handover_failed(run_id: str) -> bool:
+    """True when a run claimed a warm session but the handover failed
+    before the local watchdog became ready (v0.4.0 M040-1).
+
+    The marker is the durable WARM_HANDOVER_FAILED audit event the
+    controller writes in that path; an unreadable audit log is treated
+    as no marker (fail-open on the marker only — the run still needs
+    its own allocation evidence to count at all)."""
+    from h3_run_manifest import read_audit_log
+
+    try:
+        events = read_audit_log(ROOT, run_id)
+    except Exception:  # noqa: BLE001 - no durable marker readable
+        return False
+    return any(isinstance(e, dict) and e.get("event") == "WARM_HANDOVER_FAILED"
+               for e in events)
+
+
+def gpu_execution_attempts(task_id: str) -> int:
+    """GPU execution attempts for a task (v0.4.0 M040-1, REQ-01).
+
+    Runs that actually obtained a GPU and passed the local watchdog
+    readiness gate — i.e. _attempts_used. A 0-GPU capacity failure
+    counts zero here; see allocation_attempts_0cu for those."""
+    return _attempts_used(task_id)
+
+
+def allocation_attempts_0cu(task_id: str) -> int:
+    """0-CU allocation probes for a task (v0.4.0 M040-1, REQ-01).
+
+    Every allocation probe registers exactly one lease (one session
+    id) before `colab new` runs, so the distinct leases for the task
+    are the probe count; subtracting the runs that actually obtained
+    a GPU leaves the probes that never got a billable machine. A warm
+    claim registers no lease, so it is neither a probe nor a 0-CU
+    attempt here — it is counted in invocation_attempts only. Like
+    _attempts_used, an unreadable lease registry raises instead of
+    undercounting silently."""
+    try:
+        registry = _lease_registry()
+        leases = registry.list_leases()
+    except Exception as e:  # noqa: BLE001 - count cannot be certified
+        raise RuntimeError(
+            f"cannot certify 0-CU attempt count for task {task_id}: lease "
+            f"registry unreadable: {e}") from e
+    probes = {lease.get("session_id") for lease in leases
+              if lease.get("production_task_id") == task_id
+              and lease.get("session_id")}
+    return max(0, len(probes) - gpu_execution_attempts(task_id))
+
+
+def queue_state_path(root: Path, production_task_id: str) -> Path:
+    """Durable per-task queue state file (v0.4.0 M040-1, REQ-02/13)."""
+    from h3_task_lock import _sanitise_task_id
+
+    return (Path(root) / "model_cache"
+            / f"h3_queue_state_{_sanitise_task_id(production_task_id)}.json")
+
+
+def queue_metrics_path(root: Path, production_task_id: str) -> Path:
+    """Append-only per-task queue metrics (v0.4.0 M040-1, REQ-13):
+    one JSON line per wave, for capacity-timeslot analysis."""
+    from h3_task_lock import _sanitise_task_id
+
+    return (Path(root) / "model_cache"
+            / f"h3_queue_metrics_{_sanitise_task_id(production_task_id)}.jsonl")
+
+
+def _load_queue_state(task_id: str) -> dict | None:
+    """Load the durable queue state for a task, or None.
+
+    A missing file means "never queued"; a corrupt / unreadable file
+    also returns None (and records the fact) — a damaged state file
+    must never block re-entry (REQ-02: resume, never refuse)."""
+    path = queue_state_path(ROOT, task_id)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001 - resume fresh, never block
+        record({"event": "queue_state_unreadable", "production_task_id": task_id,
+                "path": str(path), "error": str(e)[:200]})
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data
+
+
+def _save_queue_state(task_id: str, state: dict) -> None:
+    """Atomically persist the queue state (tmp file + os.replace,
+    0600 — the same durability pattern as the run manifests)."""
+    path = queue_state_path(ROOT, task_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".h3_queue_state_", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(state, fp, sort_keys=True, indent=2)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_name, path)
+        os.chmod(path, 0o600)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _append_queue_metric(task_id: str, entry: dict) -> None:
+    """Append one wave record to the per-task queue metrics JSONL
+    (REQ-13 capacity-timeslot data). Best-effort: a metrics write
+    failure must never fail the queue itself."""
+    try:
+        path = queue_metrics_path(ROOT, task_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fp:
+            fp.write(json.dumps(
+                {"utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                 "production_task_id": task_id, **entry},
+                ensure_ascii=False, sort_keys=True) + "\n")
+            fp.flush()
+            os.fsync(fp.fileno())
+    except Exception:  # noqa: BLE001 - metrics are evidence, not a gate
+        pass
+
+
+def _record_queue_deadlines_in_ledger(task_id: str,
+                                      queue_deadline_utc: str | None = None,
+                                      session_deadline_utc: str | None = None) -> None:
+    """Record the queue cutoff and the in-flight session cutoff as
+    separate fields on the task ledger (v0.4.0 M040-1, REQ-02).
+
+    ``queue_deadline_utc`` bounds waiting for a GPU;
+    ``session_deadline_utc`` bounds the session that already holds one
+    (the lease deadline after allocation). Both are distinct from the
+    task's metric ``deadline_utc``, which never moves. Best-effort: a
+    task with no ledger file yet (provisional ledger) records nothing,
+    and a write failure is logged, never raised into the run."""
+    from h3_budget import _atomic_write_json
+
+    if queue_deadline_utc is None and session_deadline_utc is None:
+        return
+    try:
+        path = ledger_path_for_task(ROOT, task_id)
+        if not path.is_file():
+            return
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(ledger, dict):
+            return
+        if queue_deadline_utc is not None:
+            ledger["queue_deadline_utc"] = parse_task_deadline(queue_deadline_utc)
+        if session_deadline_utc is not None:
+            ledger["session_deadline_utc"] = str(session_deadline_utc)
+        ledger["updated_at_utc"] = datetime.datetime.now(
+            datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _atomic_write_json(path, {k: v for k, v in ledger.items()
+                                  if not k.startswith("_")})
+    except Exception as e:  # noqa: BLE001 - ledger annotation is not a gate
+        record({"event": "queue_ledger_annotate_failed",
+                "production_task_id": task_id, "error": str(e)[:200]})
 
 
 def _read_task_ledger(task_id: str) -> dict | None:
@@ -4339,19 +4720,47 @@ def _deliver_resume_args(task_id: str, run_id: str) -> argparse.Namespace:
         variant=None, task_spec=None)
 
 
-def _deliver_attempt_args(args, run_id: str) -> argparse.Namespace:
+def _deliver_attempt_args(args, run_id: str, queue_deadline_utc: str | None = None,
+                          queue_timeout_hours: float | None = None) -> argparse.Namespace:
     """A run_variant invocation for one controlled attempt: a copy of
     the deliver args with the derived run_id. The copy keeps the
-    resolved TaskSpec cache and the live-run confirmation flags."""
+    resolved TaskSpec cache and the live-run confirmation flags. It
+    also carries the call's resolved queue deadline (v0.4.0 M040-1),
+    so the in-run allocation backoff aborts on the QUEUE deadline
+    instead of the task deadline; an unbounded queue (timeout 0) is
+    carried as queue_timeout_hours=0 so the attempt can tell "infinite
+    queue" apart from "no queue at all"."""
     run_args = argparse.Namespace(**vars(args))
     run_args.action = "run"
     run_args.run_id = run_id
+    if queue_deadline_utc is not None:
+        run_args.queue_deadline_utc = queue_deadline_utc
+    if queue_timeout_hours is not None:
+        run_args.queue_timeout_hours = queue_timeout_hours
     return run_args
 
 
 def _deliver_result(delivered: bool, outcome: str, task_id: str, run_id: str | None,
                     delivery: dict | None, attempts_used: int, max_attempts: int,
                     steps: list, reason: str = "") -> dict:
+    """A deliver verdict. Besides the legacy ``attempts_used`` (GPU
+    execution attempts, REQ-01) it reports the three separated counts:
+    ``gpu_execution_attempts`` (= attempts_used), ``allocation_attempts_0cu``
+    (probes that never got a billable machine, best-effort — an
+    unreadable lease registry reports None rather than a fabricated
+    zero), ``invocation_attempts`` (attempts started by this deliver
+    call, counted from the new_attempt steps), and the effective
+    ``queue_deadline_utc`` (from the queue_started step, or None for an
+    unbounded queue)."""
+    try:
+        zero_cu = allocation_attempts_0cu(task_id)
+    except Exception:  # noqa: BLE001 - verdict must not fail on metrics
+        zero_cu = None
+    queue_deadline = None
+    for step in reversed(steps or []):
+        if step.get("step") == "queue_started":
+            queue_deadline = step.get("queue_deadline_utc")
+            break
     return {
         "delivered": delivered,
         "production_task_id": task_id,
@@ -4360,6 +4769,11 @@ def _deliver_result(delivered: bool, outcome: str, task_id: str, run_id: str | N
         "run_id": run_id,
         "delivery": delivery,
         "attempts_used": attempts_used,
+        "gpu_execution_attempts": attempts_used,
+        "allocation_attempts_0cu": zero_cu,
+        "invocation_attempts": sum(
+            1 for s in (steps or []) if s.get("step") == "new_attempt"),
+        "queue_deadline_utc": queue_deadline,
         "max_task_attempts": max_attempts,
         "steps": steps,
     }
@@ -4394,9 +4808,120 @@ def deliver_task(args) -> dict:
     if not 1 <= max_attempts <= MAX_TASK_ATTEMPTS_LIMIT:
         raise RuntimeError(
             f"--max-task-attempts must be 1..{MAX_TASK_ATTEMPTS_LIMIT}, got {max_attempts}")
+    # The task (metric) deadline is validated but no longer gates
+    # queueing: a task whose metric deadline is near still queues
+    # (v0.4.0 M040-1, REQ-02 — the 2700 s new-attempt margin refusal
+    # is abolished for queue tasks; it still bounds a run that already
+    # holds a GPU, inside _run_variant_inner).
     deadline = parse_task_deadline(getattr(args, "task_deadline_utc", "") or "")
+    # v0.4.0 M040-1: persistent queue. An explicit --queue-deadline-utc
+    # / --queue-timeout-hours wins; with neither given, a stored queue
+    # deadline for the same production_task_id is inherited (a re-entry
+    # after a VM restart resumes the queue instead of restarting its
+    # clock); with no stored deadline either, the 24 h default applies.
+    # --queue-timeout-hours 0 is an unbounded queue (None deadline).
+    try:
+        queue_timeout = resolve_queue_timeout_hours(args)
+        queue_deadline = resolve_queue_deadline(args)
+        wave_cooldown = resolve_wave_cooldown_sec(args)
+    except ValueError as e:
+        raise RuntimeError(str(e)) from None
+    queue_explicit = (
+        queue_timeout is not None
+        or str(getattr(args, "queue_deadline_utc", "") or "").strip() != "")
+    queue_state = _load_queue_state(task_id)
+    if queue_deadline is None and not queue_explicit:
+        stored_deadline = (queue_state or {}).get("queue_deadline_utc")
+        if isinstance(stored_deadline, str) and stored_deadline.strip():
+            try:
+                parse_task_deadline(stored_deadline)
+                queue_deadline = stored_deadline
+            except ValueError:
+                queue_deadline = None
+        if queue_deadline is None:
+            queue_deadline = resolve_queue_deadline(
+                args, default_hours=DEFAULT_QUEUE_TIMEOUT_HOURS)
     steps: list[dict] = []
     guard = 0
+    # Attempts started by THIS deliver call. The persistent count
+    # (_attempts_used) only moves when a run actually obtains a GPU, so
+    # without this a call that keeps failing allocation would loop to
+    # the iteration guard; the per-call bound keeps one WAVE to at most
+    # max_attempts new attempts, while the persistent gate below still
+    # caps total GPU-obtained attempts at max_attempts. In queue mode
+    # the bound resets each wave (see step 4) until the queue deadline.
+    started_this_call = 0
+    gpu_at_call_start = _attempts_used(task_id)
+    wave = 1
+    if queue_state and isinstance(queue_state.get("wave"), int):
+        wave = max(1, int(queue_state["wave"]))
+    # Cumulative invocations across re-entries (the result dict keeps
+    # the per-call count; the state file keeps the running total so a
+    # restart loses nothing). invocations_total advances on every new
+    # attempt start and is never reset by a wave boundary.
+    invocation_base = 0
+    if queue_state and isinstance(queue_state.get("invocation_attempts"), int):
+        invocation_base = max(0, int(queue_state["invocation_attempts"]))
+    invocations_total = invocation_base
+    wave_started_at = datetime.datetime.now(datetime.timezone.utc)
+    wave_started_mono = time.monotonic()
+    last_wave_failure = "unknown"
+    queue_announced = False
+
+    def _persist_queue(status: str) -> None:
+        """Persist the queue state (best-effort; never a gate)."""
+        try:
+            try:
+                zero_cu = allocation_attempts_0cu(task_id)
+            except Exception:  # noqa: BLE001 - metrics, not a gate
+                zero_cu = None
+            try:
+                gpu_now = gpu_execution_attempts(task_id)
+            except Exception:  # noqa: BLE001 - metrics, not a gate
+                gpu_now = None
+            _save_queue_state(task_id, {
+                "schema_version": QUEUE_STATE_SCHEMA_VERSION,
+                "production_task_id": task_id,
+                "queue_deadline_utc": queue_deadline,
+                "queue_timeout_hours": queue_timeout,
+                "wave": wave,
+                "allocation_attempts_0cu": zero_cu,
+                "gpu_execution_attempts": gpu_now,
+                "invocation_attempts": invocations_total,
+                "invocation_attempts_this_call": started_this_call,
+                "status": status,
+                "updated_at_utc": datetime.datetime.now(
+                    datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            })
+        except Exception:  # noqa: BLE001 - state is a resume aid, not a gate
+            pass
+
+    def _finish_wave(result: str) -> dict:
+        """Close the current wave: one structured record to the
+        per-task queue metrics JSONL (REQ-13) for capacity-timeslot
+        analysis, and the wave summary for the audit log."""
+        try:
+            zero_cu = allocation_attempts_0cu(task_id)
+        except Exception:  # noqa: BLE001 - metrics, not a gate
+            zero_cu = None
+        try:
+            gpu_now = gpu_execution_attempts(task_id)
+        except Exception:  # noqa: BLE001 - metrics, not a gate
+            gpu_now = None
+        ended_at = datetime.datetime.now(datetime.timezone.utc)
+        summary = {
+            "wave": wave,
+            "started_at_utc": wave_started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ended_at_utc": ended_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "duration_sec": round(time.monotonic() - wave_started_mono, 3),
+            "allocation_attempts_0cu": zero_cu,
+            "gpu_execution_attempts": gpu_now,
+            "invocation_attempts": started_this_call,
+            "gpu_model": None,
+            "result": result,
+        }
+        _append_queue_metric(task_id, summary)
+        return summary
     # TASK-008.1: the caller's --run-id is attempt 1 only. Once a new
     # attempt has been started in this deliver call, later attempts must
     # derive a fresh run_id — reusing the first id would collide with
@@ -4404,7 +4929,7 @@ def deliver_task(args) -> dict:
     initial_run_id_used = False
     while True:
         guard += 1
-        if guard > max_attempts + 10:
+        if guard > QUEUE_GUARD_ITERATIONS:
             return _deliver_result(False, "loop_guard", task_id, None, None,
                                    _attempts_used(task_id), max_attempts, steps,
                                    "deliver loop exceeded its iteration guard; refusing to continue")
@@ -4480,13 +5005,79 @@ def deliver_task(args) -> dict:
                                    _attempts_used(task_id), max_attempts, steps,
                                    f"in-flight run {run_id} refused resume without progressing "
                                    f"({reason[:300]})")
-        # 4. Controlled new attempt behind the gates.
+        # 4. Controlled new attempt behind the gates: the persistent
+        # cap (GPU-obtained attempts) and the per-wave cap (attempts
+        # started in this wave) are separate gates. A wave may start at
+        # most max_attempts new attempts, and the task may obtain a GPU
+        # at most max_attempts times in total. A wave that ends without
+        # a GPU does not exhaust the task: the queue continues after
+        # the inter-wave cooldown until the queue deadline (REQ-02).
+        # The queue deadline — not the task (metric) deadline — bounds
+        # waiting for a GPU (see the header: the 2700 s margin refusal
+        # is abolished for queue tasks).
+        if not queue_announced:
+            queue_announced = True
+            steps.append({"step": "queue_started",
+                          "queue_deadline_utc": queue_deadline, "wave": wave,
+                          "detail": "queueing for a GPU until "
+                                    f"{queue_deadline or 'no time limit (budget-bound)'}; "
+                                    f"wave cooldown {wave_cooldown}s ±15%"})
+            _persist_queue("queueing")
+            _record_queue_deadlines_in_ledger(task_id, queue_deadline_utc=queue_deadline)
+            record({"event": "queue_started", "production_task_id": task_id,
+                    "queue_deadline_utc": queue_deadline, "wave": wave})
         attempts_used = _attempts_used(task_id)
+        if queue_deadline is not None:
+            queue_dt = datetime.datetime.strptime(
+                queue_deadline, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+            if datetime.datetime.now(datetime.timezone.utc) >= queue_dt:
+                _finish_wave("queue_timeout")
+                _persist_queue("queue_timeout")
+                return _deliver_result(False, "queue_timeout", task_id,
+                                       runs[-1].get("run_id") if runs else None, None,
+                                       attempts_used, max_attempts, steps,
+                                       f"queue deadline {queue_deadline} reached without obtaining a GPU")
         if attempts_used >= max_attempts:
             return _deliver_result(False, "attempts_exhausted", task_id,
                                    runs[-1].get("run_id") if runs else None, None,
                                    attempts_used, max_attempts, steps,
                                    f"task already used {attempts_used}/{max_attempts} GPU attempts")
+        if started_this_call >= max_attempts:
+            if attempts_used > gpu_at_call_start:
+                # This call already obtained a GPU (a real execution
+                # attempt failed afterwards): the persistent cap
+                # governs, and the call stops here — queueing only
+                # waits for a GPU, it never re-spends GPU attempts.
+                _finish_wave("gpu_attempt_failed")
+                return _deliver_result(False, "attempts_exhausted", task_id,
+                                       runs[-1].get("run_id") if runs else None, None,
+                                       attempts_used, max_attempts, steps,
+                                       f"this deliver call already started {started_this_call}/{max_attempts} "
+                                       f"attempt(s) and obtained a GPU "
+                                       f"(GPU attempts used: {attempts_used}/{max_attempts}); "
+                                       f"refusing another attempt in this call")
+            # Wave {wave} spent without a GPU: cool down, then start
+            # the next wave in the same call (queue deadline already
+            # checked above — still in the future).
+            _finish_wave(last_wave_failure)
+            cooldown = compute_wave_cooldown(
+                wave_cooldown, jitter_fn=getattr(args, "jitter_fn", None))
+            steps.append({"step": "queue_wave_cooldown", "wave": wave,
+                          "detail": f"wave {wave} ended with no GPU "
+                                    f"(0-CU failures; last: {last_wave_failure}); "
+                                    f"cooling down {cooldown}s before wave {wave + 1}"})
+            record({"event": "queue_wave_cooldown",
+                    "production_task_id": task_id, "wave": wave,
+                    "cooldown_sec": cooldown,
+                    "queue_deadline_utc": queue_deadline})
+            wave += 1
+            started_this_call = 0
+            wave_started_at = datetime.datetime.now(datetime.timezone.utc)
+            wave_started_mono = time.monotonic()
+            last_wave_failure = "unknown"
+            _persist_queue("queueing")
+            _queue_sleep(args, cooldown)
+            continue
         latest = runs[-1] if runs else None
         if latest is not None and latest.get("task_state") != "FAILED":
             return _deliver_result(False, "blocked_unexpected_state", task_id,
@@ -4539,17 +5130,15 @@ def deliver_task(args) -> dict:
                                    attempts_used, max_attempts, steps,
                                    f"remaining budget grants only {wall}s of wall time; "
                                    f"a minimal attempt needs {MIN_ATTEMPT_WALL_SEC}s")
-        effective_deadline = deadline or (ledger.get("deadline_utc") if isinstance(ledger, dict) else None)
-        if effective_deadline:
-            deadline_dt = datetime.datetime.strptime(
-                effective_deadline, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
-            now_dt = datetime.datetime.now(datetime.timezone.utc)
-            if (deadline_dt - now_dt).total_seconds() < MIN_ATTEMPT_WALL_SEC + DEADLINE_MARGIN_SEC:
-                return _deliver_result(False, "deadline_passed", task_id,
-                                       latest.get("run_id") if latest else None, None,
-                                       attempts_used, max_attempts, steps,
-                                       f"less than {MIN_ATTEMPT_WALL_SEC + DEADLINE_MARGIN_SEC}s remain "
-                                       f"before the task deadline {effective_deadline}")
+        # v0.4.0 M040-1: no task-deadline gate here anymore. The old
+        # check refused a new attempt when less than
+        # MIN_ATTEMPT_WALL_SEC + DEADLINE_MARGIN_SEC remained before
+        # the task (metric) deadline — that is exactly the refusal
+        # REQ-02 abolishes for queue tasks: waiting for a GPU is
+        # bounded by the queue deadline (checked in step 4) and the
+        # 30 CU budget (checked above), never by the metric deadline.
+        # The 14400 s in-flight session cap still bounds a run once
+        # it holds a GPU (see _run_variant_inner / _try_claim_warm_session).
         # Spec for the new attempt (resolved here, not upfront: reuse /
         # archive / resume paths need no spec at all).
         try:
@@ -4578,19 +5167,32 @@ def deliver_task(args) -> dict:
             # Second and later attempts always derive a fresh id.
             run_id = _fresh_run_id()
         steps.append({"step": "new_attempt", "run_id": run_id,
-                      "detail": f"attempt {attempts_used + 1}/{max_attempts}, wall {wall}s "
-                                f"at {rate} CU/h"})
+                      "detail": f"attempt {started_this_call + 1}/{max_attempts} in this call "
+                                f"(prior GPU attempts used: {attempts_used}/{max_attempts}), "
+                                f"wall {wall}s at {rate} CU/h"})
+        started_this_call += 1
+        invocations_total += 1
         try:
-            result = _run_variant_inner(_deliver_attempt_args(args, run_id))
+            result = _run_variant_inner(_deliver_attempt_args(
+                args, run_id, queue_deadline_utc=queue_deadline,
+                queue_timeout_hours=queue_timeout))
         except Exception as e:  # noqa: BLE001 - deterministic vs transient split
             if _is_deterministic_error(e):
+                try:
+                    _fresh_used = _attempts_used(task_id)
+                except Exception:  # noqa: BLE001 - report the gate-time count
+                    _fresh_used = attempts_used
                 return _deliver_result(False, "deterministic_error", task_id, run_id, None,
-                                       attempts_used + 1, max_attempts, steps,
+                                       _fresh_used, max_attempts, steps,
                                        f"deterministic failure, refusing to retry: {e}")
+            # v0.4.0 M040-1: classify the wave-ending failure for the
+            # queue metrics (REQ-13) — the wave boundary records it.
+            last_wave_failure = classify_allocation_error(str(e))
             steps.append({"step": "attempt_failed_transient", "run_id": run_id,
                           "detail": f"{type(e).__name__}: {str(e)[:300]}"})
             continue
         steps.append({"step": "new_attempt_succeeded", "run_id": run_id})
+        _persist_queue("delivered")
         return _deliver_result(True, "new_attempt_succeeded", task_id, run_id,
                                (result or {}).get("delivery"), attempts_used + 1,
                                max_attempts, steps)
@@ -5077,8 +5679,21 @@ def _run_variant_inner(args) -> dict:
             # the run now owns; its identity must land in the manifest
             # before the run proceeds (same strict contract as the cold
             # post-allocation write below).
+            # The verified stage is recorded here too: last_verified_stage
+            # is the allocation evidence _attempts_used reads, and it was
+            # never set to GPU_ALLOCATED anywhere before (2026-12-05).
             _manifest_update_strict(args.run_id, task_state="GPU_ALLOCATED",
-                                    session_id=session, session_state="ACTIVE")
+                                    session_id=session, session_state="ACTIVE",
+                                    last_verified_stage="GPU_ALLOCATED")
+            # v0.4.0 M040-1: the in-flight session cutoff is recorded
+            # on the ledger as its own field, distinct from the queue
+            # cutoff (queue_deadline_utc) and the task metric deadline
+            # (deadline_utc). Set in memory too: later reconcile_budget
+            # calls persist the in-memory ledger dict.
+            ledger["session_deadline_utc"] = warm_claim["deadline_utc"]
+            _record_queue_deadlines_in_ledger(
+                args.production_task_id,
+                session_deadline_utc=warm_claim["deadline_utc"])
         # Allocation loop (v0.3.0 M1): outer elastic backoff rounds
         # wrapping the inner GPU_ATTEMPT_PLAN = (G4, G4 retry,
         # A100_HIGH_MEM). Capacity failures exhaust the inner plan, then
@@ -5104,6 +5719,18 @@ def _run_variant_inner(args) -> dict:
         # The post-probe update replaces this deadline with the
         # budget-derived value at the actual live rate.
         allocation_rounds = 0 if warm_claim is not None else resolve_allocation_rounds(args)
+        # v0.4.0 M040-1: the queue deadline for this run (deliver
+        # passes its resolved absolute deadline through the attempt
+        # args; a raw run resolves its own explicit timeout/deadline).
+        # Unlimited rounds without any queue bound would spin forever
+        # on a raw run — refuse that instead of looping.
+        queue_deadline_str = resolve_queue_deadline(args)
+        if (allocation_rounds is None and queue_deadline_str is None
+                and resolve_queue_timeout_hours(args) != 0.0):
+            raise RuntimeError(
+                "--allocation-rounds unlimited requires a queue bound: "
+                "pass --queue-timeout-hours (0 = unbounded queue) or "
+                "--queue-deadline-utc, or run under deliver")
         # Sleep injection for offline tests: args may carry sleep_fn /
         # jitter_fn (the fault-injection harness passes them); production
         # uses the module-level sleep_fn (time.sleep) and random jitter.
@@ -5132,7 +5759,11 @@ def _run_variant_inner(args) -> dict:
                     effective_deadline = ledger_deadline
             except ValueError:
                 effective_deadline = None
-        for round_idx in range(allocation_rounds):
+        # v0.4.0 M040-1: a while loop, because unlimited rounds have no
+        # range() bound — the loop ends on allocation, a fatal error,
+        # or the queue-deadline backoff abort below.
+        round_idx = 0
+        while allocation_rounds is None or round_idx < allocation_rounds:
             round_last_capacity_err = None
             # v0.3.2 R6: set when attempt 0 fails with CAPACITY_TRANSIENT
             # (503 = G4 pool empty this round). Attempt 1 is then skipped
@@ -5151,7 +5782,8 @@ def _run_variant_inner(args) -> dict:
                 session = allocate_managed_session(choice, args.run_id)
                 allocation_attempted = True
                 record({"event": "allocation_attempt", "session": session, "gpu": chosen_key, "variant": variant, "run_id": args.run_id,
-                        "round": round_idx + 1, "total_rounds": allocation_rounds})
+                        "round": round_idx + 1, "total_rounds": (allocation_rounds
+                                                                 if allocation_rounds is not None else "unlimited")})
                 # TASK-006 P1-B: pre-register the session as `allocating`
                 # and the lease as non-final BEFORE the CLI `new` call.
                 # A lease-registration failure here raises before any GPU
@@ -5279,15 +5911,42 @@ def _run_variant_inner(args) -> dict:
                 # identity never landed must fail the run, not proceed as
                 # if the session were recorded (the pre-allocation write
                 # above already recorded it; this move confirms it).
+                # Record the verified stage as well: last_verified_stage
+                # is the allocation evidence _attempts_used reads, and it
+                # was never set to GPU_ALLOCATED anywhere before
+                # (2026-12-05). Without it a run that allocated a GPU
+                # and then failed before MODELS_READY left no stage
+                # evidence and would not count as a GPU attempt.
                 _manifest_update_strict(args.run_id, task_state="GPU_ALLOCATED",
-                                        session_id=session, session_state="ACTIVE")
+                                        session_id=session, session_state="ACTIVE",
+                                        last_verified_stage="GPU_ALLOCATED")
                 break
             if created:
                 break
-            if round_last_capacity_err is not None and round_idx + 1 < allocation_rounds:
+            # v0.4.0 M040-1: unlimited rounds (allocation_rounds None)
+            # keep going until the queue deadline ends the backoff
+            # below; bounded rounds stop after the last round.
+            if round_last_capacity_err is not None and (
+                    allocation_rounds is None
+                    or round_idx + 1 < allocation_rounds):
                 err_class, err_msg = round_last_capacity_err
                 delay = compute_backoff_delay(round_idx, jitter_fn=_jitter)
-                if effective_deadline:
+                if queue_deadline_str is not None:
+                    # Queueing: the backoff aborts only when sleeping
+                    # past the QUEUE deadline — the task (metric)
+                    # deadline never aborts a queued allocation
+                    # (REQ-02). No 2700 s margin: the queue deadline
+                    # IS the cutoff.
+                    queue_dt = datetime.datetime.strptime(
+                        queue_deadline_str, "%Y-%m-%dT%H:%M:%SZ"
+                    ).replace(tzinfo=datetime.timezone.utc)
+                    now_dt = datetime.datetime.now(datetime.timezone.utc)
+                    if (queue_dt - now_dt).total_seconds() - delay < 0:
+                        raise RuntimeError(
+                            f"GPU allocation backoff aborted before round {round_idx + 2}: "
+                            f"queue deadline {queue_deadline_str} reached"
+                        )
+                elif effective_deadline:
                     deadline_dt = datetime.datetime.strptime(
                         effective_deadline, "%Y-%m-%dT%H:%M:%SZ"
                     ).replace(tzinfo=datetime.timezone.utc)
@@ -5299,7 +5958,8 @@ def _run_variant_inner(args) -> dict:
                         )
                 backoff_payload = {
                     "round": round_idx + 1,
-                    "total_rounds": allocation_rounds,
+                    "total_rounds": (allocation_rounds
+                                     if allocation_rounds is not None else "unlimited"),
                     "sleep_sec": round(delay, 2),
                     "error_class": err_class,
                     "last_gpu": chosen_key,
@@ -5312,12 +5972,18 @@ def _run_variant_inner(args) -> dict:
                 except Exception:
                     pass
                 _sleep(delay)
+                round_idx += 1
                 continue
             if round_last_capacity_err is not None:
                 raise RuntimeError(
                     f"GPU allocation failed ({chosen_key}): {round_last_capacity_err[1][:500]}; "
-                    f"exhausted {allocation_rounds} round(s)"
+                    f"exhausted {allocation_rounds if allocation_rounds is not None else 'unlimited'} round(s)"
                 )
+            # Defensive: no capacity error and no GPU — the inner loop
+            # raises on every other failure path, so reaching here
+            # means the round ended without a verdict; never spin on
+            # the same round.
+            raise RuntimeError("GPU allocation did not complete")
         if warm_claim is None and (not created or session is None):
             raise RuntimeError("GPU allocation did not complete")
         # TASK-006 P1-B: confirm the pre-registered record. The CLI
@@ -5362,6 +6028,22 @@ def _run_variant_inner(args) -> dict:
             record({"event": "watchdog_ready", "session": session, "ready_file": str(ready_path)})
         except Exception as e:  # noqa: BLE001
             record({"event": "watchdog_start_failed", "session": session, "error": str(e)[:300]})
+            if warm_claim is not None:
+                # v0.4.0 M040-1: a warm-pool claim whose handover failed
+                # before the local watchdog became ready never executed
+                # — the durable marker excludes the run from
+                # _attempts_used (the session was already counted under
+                # the run that first obtained it). A cold run failing
+                # here keeps counting: its GPU was obtained and billed.
+                try:
+                    from h3_run_manifest import record_audit_event
+
+                    record_audit_event(ROOT, args.run_id, "WARM_HANDOVER_FAILED",
+                                       {"session": session, "error": str(e)[:300]})
+                except Exception:  # noqa: BLE001 - marker is evidence, not a gate
+                    pass
+                record({"event": "warm_handover_failed", "session": session,
+                        "run_id": args.run_id, "error": str(e)[:300]})
             if watchdog_proc is not None:
                 try:
                     if watchdog_proc.poll() is None:
@@ -5406,6 +6088,13 @@ def _run_variant_inner(args) -> dict:
                 # raises into the outer finally, which stops the session;
                 # only a Drive mirror failure degrades to a warning).
                 _update_gpu_lease_deadline(session, session_budget_deadline_utc)
+                # v0.4.0 M040-1: the in-flight session cutoff on the
+                # ledger, distinct from the queue cutoff and the task
+                # metric deadline (see the warm-claim write above).
+                ledger["session_deadline_utc"] = session_budget_deadline_utc
+                _record_queue_deadlines_in_ledger(
+                    args.production_task_id,
+                    session_deadline_utc=session_budget_deadline_utc)
                 record({"event": "watchdog_deadline_updated", "session": session,
                         "budget_sec": budget_sec, "rate_cu_h": live["rate"],
                         "deadline_utc": session_budget_deadline_utc})
@@ -5821,11 +6510,26 @@ def main():
                              "never claims a missing local copy verified.")
     parser.add_argument("--max-task-attempts", type=int, default=DEFAULT_MAX_TASK_ATTEMPTS,
                         help="TASK-008: deliver / run --auto-recover: maximum GPU "
-                             "attempts for the whole task (1..3, default 2).")
-    parser.add_argument("--allocation-rounds", type=int, default=None,
+                             "attempts for the whole task (1..10, default 2).")
+    parser.add_argument("--allocation-rounds", default=None,
                         help="v0.3.0 M1: elastic backoff rounds on transient GPU capacity "
-                             "failure (1..5). Default 3 for deliver / --auto-recover, "
-                             "1 for a raw run.")
+                             "failure (1..N, or 0 / 'unlimited' for continuous queueing; "
+                             "unlimited needs a queue bound). Default 3 for deliver / "
+                             "--auto-recover, 1 for a raw run.")
+    parser.add_argument("--queue-timeout-hours", type=float, default=None,
+                        help="v0.4.0 M040-1: how long deliver / --auto-recover queues "
+                             "for a GPU, in hours (any positive number; 0 = queue "
+                             "without a time limit, bounded only by the 30 CU budget "
+                             "and an explicit cancellation). Default 24.0 for deliver.")
+    parser.add_argument("--queue-deadline-utc", default="",
+                        help="v0.4.0 M040-1: absolute queue cutoff (UTC, "
+                             "YYYY-MM-DDTHH:MM:SSZ). Combines with "
+                             "--queue-timeout-hours: the earlier deadline wins; "
+                             "a deadline already in the past is refused.")
+    parser.add_argument("--wave-cooldown-sec", type=int, default=None,
+                        help="v0.4.0 M040-1: steady cooldown between queue waves, "
+                             "in seconds (60..3600, default 600), with ±15% "
+                             "random jitter against /tun/m/assign rate control.")
     parser.add_argument("--bootstrap-mode", choices=("bundled", "legacy"), default="bundled",
                         help="v0.3.0 M2: bundled uploads the Stage-1/Stage-2 tars; "
                              "legacy uploads one file at a time. Bundled applies "
@@ -5856,6 +6560,20 @@ def main():
         parser.error(str(e))
     try:
         a.allocation_rounds = resolve_allocation_rounds(a)
+    except ValueError as e:
+        parser.error(str(e))
+    try:
+        a.queue_timeout_hours = resolve_queue_timeout_hours(a)
+    except ValueError as e:
+        parser.error(str(e))
+    try:
+        # Validate only here (no default): deliver resolves its 24 h
+        # default; a raw run has no queue deadline unless asked.
+        resolve_queue_deadline(a)
+    except ValueError as e:
+        parser.error(str(e))
+    try:
+        a.wave_cooldown_sec = resolve_wave_cooldown_sec(a)
     except ValueError as e:
         parser.error(str(e))
     try:

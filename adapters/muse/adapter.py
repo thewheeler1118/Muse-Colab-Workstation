@@ -22,7 +22,9 @@ cleanup reserve, 14400 s maximum session lifetime.
 """
 from __future__ import annotations
 
+import datetime
 import json
+import math
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,19 +53,29 @@ BUDGET_MAX_SESSION_SECONDS = MAX_SESSION_SECONDS
 # v0.3.0 M1/M2/M4 options the adapter maps. The bounds are the
 # controller's and the wrapper's, duplicated here as literals (same
 # practice as assert_budget_constants): h3_controller
-# resolve_allocation_rounds (1..MAX_ALLOCATION_ROUNDS=5),
+# resolve_allocation_rounds (1..N, or 0 / "unlimited" for continuous
+# queueing — v0.4.0 M040-1 removed the old 1..5 cap),
 # resolve_bootstrap_mode (bundled|legacy, default bundled),
 # _validate_keep_warm_ttl (0 or 60..900); scripts/run_h3_task.sh
 # validates the identical ranges and refuses anything else. The
 # adapter is stricter than the controller in two deliberate ways: it
 # rejects bools (True == 1 in Python) and it never case-folds
 # bootstrap_mode — "Bundled" is refused, not silently corrected.
+# The same strictness applies to the v0.4.0 M040-1 queue options:
+# allocation_rounds accepts only an int or the exact string
+# "unlimited", never "Unlimited" or "3".
 ALLOCATION_ROUNDS_MIN = 1
-ALLOCATION_ROUNDS_MAX = 5
 BOOTSTRAP_MODES = ("bundled", "legacy")
 KEEP_WARM_TTL_OFF = 0
 KEEP_WARM_TTL_MIN_SEC = 60
 KEEP_WARM_TTL_MAX_SEC = 900
+# v0.4.0 M040-1 queue options.
+MAX_TASK_ATTEMPTS_MIN = 1
+MAX_TASK_ATTEMPTS_MAX = 10
+WAVE_COOLDOWN_MIN_SEC = 60
+WAVE_COOLDOWN_MAX_SEC = 3600
+WAVE_COOLDOWN_DEFAULT_SEC = 600
+QUEUE_TIMEOUT_DEFAULT_HOURS = 24.0
 
 
 def assert_budget_constants() -> dict:
@@ -115,25 +127,48 @@ class Authorization:
     # costs CU while idle, so the adapter never defaults it on and
     # always maps the value explicitly (including 0) so the OFF state
     # is visible in the wrapper args, never an omission.
-    allocation_rounds: int | None = None
+    # v0.4.0 M040-1: allocation_rounds also accepts 0 or the exact
+    # string "unlimited" (continuous queueing — the old 1..5 cap is
+    # gone); queue_timeout_hours None omits the flag (controller
+    # default 24 h for deliver), 0 maps explicitly as the unbounded
+    # queue; queue_deadline_utc None omits the flag; wave_cooldown_sec
+    # None omits the flag (controller default 600 s).
+    allocation_rounds: int | str | None = None
     bootstrap_mode: str | None = None
     keep_warm_ttl: int = KEEP_WARM_TTL_OFF
+    queue_timeout_hours: float | int | None = None
+    queue_deadline_utc: str | None = None
+    wave_cooldown_sec: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.production_task_id, str) or not self.production_task_id.strip():
             raise ValueError("production_task_id is required (never reused silently)")
-        if self.max_task_attempts not in (1, 2, 3):
-            raise ValueError("max_task_attempts must be 1, 2 or 3")
+        if (isinstance(self.max_task_attempts, bool)
+                or not isinstance(self.max_task_attempts, int)
+                or not MAX_TASK_ATTEMPTS_MIN <= self.max_task_attempts <= MAX_TASK_ATTEMPTS_MAX):
+            raise ValueError(
+                "max_task_attempts must be an integer "
+                f"{MAX_TASK_ATTEMPTS_MIN}..{MAX_TASK_ATTEMPTS_MAX}")
         if self.allocation_rounds is not None:
-            if (isinstance(self.allocation_rounds, bool)
-                    or not isinstance(self.allocation_rounds, int)):
+            if isinstance(self.allocation_rounds, bool):
                 raise ValueError(
-                    "allocation_rounds must be None or an integer "
-                    f"{ALLOCATION_ROUNDS_MIN}..{ALLOCATION_ROUNDS_MAX}")
-            if not ALLOCATION_ROUNDS_MIN <= self.allocation_rounds <= ALLOCATION_ROUNDS_MAX:
+                    "allocation_rounds must be None, an integer >= 1, 0, "
+                    "or the exact string 'unlimited'")
+            if isinstance(self.allocation_rounds, str):
+                if self.allocation_rounds != "unlimited":
+                    raise ValueError(
+                        "allocation_rounds must be None, an integer >= 1, "
+                        "0, or the exact string 'unlimited', "
+                        f"got {self.allocation_rounds!r}")
+            elif not isinstance(self.allocation_rounds, int):
                 raise ValueError(
-                    "allocation_rounds must be None or an integer "
-                    f"{ALLOCATION_ROUNDS_MIN}..{ALLOCATION_ROUNDS_MAX}, "
+                    "allocation_rounds must be None, an integer >= 1, 0, "
+                    "or the exact string 'unlimited', "
+                    f"got {self.allocation_rounds!r}")
+            elif self.allocation_rounds < 0:
+                raise ValueError(
+                    "allocation_rounds must be None, an integer >= 1, 0, "
+                    "or the exact string 'unlimited', "
                     f"got {self.allocation_rounds!r}")
         if self.bootstrap_mode is not None and self.bootstrap_mode not in BOOTSTRAP_MODES:
             raise ValueError(
@@ -149,6 +184,42 @@ class Authorization:
                 "keep_warm_ttl must be 0 (warm pool disabled) or "
                 f"{KEEP_WARM_TTL_MIN_SEC}..{KEEP_WARM_TTL_MAX_SEC} seconds, "
                 f"got {self.keep_warm_ttl!r}")
+        if self.queue_timeout_hours is not None:
+            if (isinstance(self.queue_timeout_hours, bool)
+                    or not isinstance(self.queue_timeout_hours, (int, float))):
+                raise ValueError(
+                    "queue_timeout_hours must be None or a number "
+                    "(0 = queue without a time limit), "
+                    f"got {self.queue_timeout_hours!r}")
+            if (math.isnan(float(self.queue_timeout_hours))
+                    or math.isinf(float(self.queue_timeout_hours))
+                    or float(self.queue_timeout_hours) < 0):
+                raise ValueError(
+                    "queue_timeout_hours must be None or a number "
+                    "(0 = queue without a time limit), "
+                    f"got {self.queue_timeout_hours!r}")
+        if self.queue_deadline_utc is not None:
+            if not isinstance(self.queue_deadline_utc, str):
+                raise ValueError(
+                    "queue_deadline_utc must be None or a UTC timestamp "
+                    "(YYYY-MM-DDTHH:MM:SSZ), "
+                    f"got {self.queue_deadline_utc!r}")
+            try:
+                datetime.datetime.strptime(
+                    self.queue_deadline_utc, "%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                raise ValueError(
+                    "queue_deadline_utc must be None or a UTC timestamp "
+                    "(YYYY-MM-DDTHH:MM:SSZ), "
+                    f"got {self.queue_deadline_utc!r}") from None
+        if self.wave_cooldown_sec is not None:
+            if (isinstance(self.wave_cooldown_sec, bool)
+                    or not isinstance(self.wave_cooldown_sec, int)
+                    or not WAVE_COOLDOWN_MIN_SEC <= self.wave_cooldown_sec <= WAVE_COOLDOWN_MAX_SEC):
+                raise ValueError(
+                    "wave_cooldown_sec must be None or an integer "
+                    f"{WAVE_COOLDOWN_MIN_SEC}..{WAVE_COOLDOWN_MAX_SEC}, "
+                    f"got {self.wave_cooldown_sec!r}")
 
 
 def to_wrapper_args(auth: Authorization, task_spec_path: Path | str) -> list[str]:
@@ -183,11 +254,20 @@ def to_wrapper_args(auth: Authorization, task_spec_path: Path | str) -> list[str
     # TASK-RELEASE-V032 R5: explicit M1/M2/M4 options. None omits the
     # flag (controller default applies); keep_warm_ttl always maps,
     # including the 0 default, so OFF is explicit in the args.
+    # v0.4.0 M040-1: the queue options map the same way. None omits
+    # the flag (controller defaults: queue 24 h, cooldown 600 s);
+    # queue_timeout_hours 0 maps explicitly as the unbounded queue.
     if auth.allocation_rounds is not None:
         args += ["--allocation-rounds", str(auth.allocation_rounds)]
     if auth.bootstrap_mode is not None:
         args += ["--bootstrap-mode", auth.bootstrap_mode]
     args += ["--keep-warm-ttl", str(auth.keep_warm_ttl)]
+    if auth.queue_timeout_hours is not None:
+        args += ["--queue-timeout-hours", str(auth.queue_timeout_hours)]
+    if auth.queue_deadline_utc is not None:
+        args += ["--queue-deadline-utc", auth.queue_deadline_utc]
+    if auth.wave_cooldown_sec is not None:
+        args += ["--wave-cooldown-sec", str(auth.wave_cooldown_sec)]
     return args
 
 
@@ -420,7 +500,6 @@ def status_report(
 check_restart_state = check_existing_task_state
 
 __all__ = [
-    "ALLOCATION_ROUNDS_MAX",
     "ALLOCATION_ROUNDS_MIN",
     "Authorization",
     "BOOTSTRAP_MODES",
@@ -431,6 +510,12 @@ __all__ = [
     "KEEP_WARM_TTL_MAX_SEC",
     "KEEP_WARM_TTL_MIN_SEC",
     "KEEP_WARM_TTL_OFF",
+    "MAX_TASK_ATTEMPTS_MAX",
+    "MAX_TASK_ATTEMPTS_MIN",
+    "QUEUE_TIMEOUT_DEFAULT_HOURS",
+    "WAVE_COOLDOWN_DEFAULT_SEC",
+    "WAVE_COOLDOWN_MAX_SEC",
+    "WAVE_COOLDOWN_MIN_SEC",
     "assert_budget_constants",
     "build_task_spec",
     "check_existing_task_state",
