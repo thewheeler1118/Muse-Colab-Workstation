@@ -21,9 +21,15 @@ running me".
    any live call, at 0 CU.
 3. Maps an explicit authorization to managed wrapper parameters —
    `Authorization` → `scripts/run_h3_task.sh` args
-   (`--confirm-live`, `--production-task-id`, `--task-spec`,
-   `--deliver`, `--max-task-attempts 1–3`, optional
-   `--authorize-new-task` / `--task-deadline-utc` / `--run-id`).
+   (`--confirm-live`, `--production-task-id`, `--task-spec`
+   (repeatable) or `--batch-spec`, `--deliver`,
+   `--max-task-attempts 1–10`, optional `--authorize-new-task` /
+   `--task-deadline-utc` / `--run-id`, queueing
+   `--queue-timeout-hours` / `--queue-deadline-utc` /
+   `--wave-cooldown-sec` / `--allocation-rounds`, warm pool
+   `--keep-warm-ttl` (0 or 60..3600, clamped, never a startup
+   refusal) / `--warm-claim-policy strict|attempt-anyway`, and
+   `--restore-local` / `--no-restore-local`).
    Without `confirm_live=True` the mapping refuses.
 4. Handles Muse conversation messages and status reports
    (`status_report`): budget constants, run id, delivered MP4
@@ -66,6 +72,19 @@ running me".
 - Implement a second Drive upload protocol.
 - Replace `h3_shutdown_executor.py`.
 - Bypass the controller's production authorization checks.
+
+## Standard launch templates (v0.4.0)
+
+The adapter emits these through `scripts/run_h3_task.sh` (see
+`docs/runbooks/production-run.md` for the full runbook):
+
+1. **Single spec, persistent queue:**
+
+   `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task>.json --production-task-id <task_id> --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2`
+
+2. **Multi-spec batch, one session:**
+
+   `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --production-task-id <batch_id> --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2 --keep-warm-ttl 3600`
 
 ## Launch scheduling (v0.3.2 R6)
 

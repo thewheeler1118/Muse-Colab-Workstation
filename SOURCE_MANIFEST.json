@@ -41,8 +41,8 @@
     },
     {
       "path": "CHANGELOG.md",
-      "size_bytes": 65362,
-      "sha256": "6c3cd96c6e63cff8908887186474f002b2bdd4c2d2996e527e35b2ad84de0faa",
+      "size_bytes": 70963,
+      "sha256": "932cd85ddba165056f6c1baaa3413ea65b8ad8531df2fdda2819233471fe4a6d",
       "role": "Supporting file"
     },
     {
@@ -53,8 +53,8 @@
     },
     {
       "path": "README.md",
-      "size_bytes": 8963,
-      "sha256": "004a71f3e8f48a759e0800425d0cd3f2954f0538c2174fed19de7603c7ca7f2f",
+      "size_bytes": 10355,
+      "sha256": "f54d709c64e208b89b845eda5ded4eab69e978e03b34258d8b3409b8273b5709",
       "role": "Supporting file"
     },
     {
@@ -65,8 +65,8 @@
     },
     {
       "path": "adapters/muse/README.md",
-      "size_bytes": 5155,
-      "sha256": "f732e9e74ce85298b1c5f8069edc9f56138314db3542628ed32c9420f76d98a8",
+      "size_bytes": 6155,
+      "sha256": "6ac368f070d92064fe0133920df9c1dff6505717c5afffc8fe43c428d8fe400a",
       "role": "Supporting file"
     },
     {
@@ -533,8 +533,8 @@
     },
     {
       "path": "docs/runbooks/production-run.md",
-      "size_bytes": 7689,
-      "sha256": "f236dd740932cbe20cfeb2e72cee3a82f41da767cc25d96337597494ae6271d0",
+      "size_bytes": 11557,
+      "sha256": "765005c968c2cea0c3a884e5ba4173deab240986aa0c79e529f96e8d2ead1800",
       "role": "Documentation / evidence"
     },
     {
@@ -1417,6 +1417,12 @@
       "path": "tests/test_v040_m3_gates.py",
       "size_bytes": 37154,
       "sha256": "2483faae171d135eba9a1ab59305877337f9cc0bfb3d186d99774725d95aa534",
+      "role": "Tests"
+    },
+    {
+      "path": "tests/test_v040_m4_fault_injection.py",
+      "size_bytes": 29578,
+      "sha256": "4af59bb84ea66e9a6b087dd485eda1f96367f09de39e71231ef0d615f115a684",
       "role": "Tests"
     },
     {

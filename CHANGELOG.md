@@ -1,6 +1,20 @@
 # CHANGELOG
 
-## v0.4.0 — Unreleased (TASK-RELEASE-V040, in progress)
+## v0.4.0 — 2026-12-06 (TASK-RELEASE-V040)
+
+Release status: `V040_RELEASE_PUBLISHED` / `OFFLINE_VERIFIED`
+(1329 offline tests, 0 failures, incl. 129 new v0.4.0 tests; GitHub
+Actions 6/6 checks on the PR HEAD) — `V040_LIVE_E2E_NOT_YET_RUN` (no
+GPU session was started, no CU spent for this release; the release
+must be proven live with a NEW task id and a NEW budget ledger after
+release — v0.3.1/v0.3.2 history runs are never force-taken-over by
+the v0.4.0 controller) — production upgrade follows as a separate
+step after release (see `TASK-RELEASE-V040-PROGRESS.md`).
+
+No budget / safety-constant changes: 30 CU/task, 25 CU/session,
+0.75 CU cleanup reserve, 14400 s cap, TaskLock, tri-state shutdown,
+and the v0.3.1 P0-B strict session pre-registration are unchanged.
+`GPU_ATTEMPT_PLAN` stays `("G4", "G4", "A100_HIGH_MEM")`.
 
 ### M040-1 — Separated attempt counting + persistent queue engine (REQ-01/02/11/13)
 
@@ -219,6 +233,86 @@ See `docs/upstream/UPSTREAM_LOCK.json`, `PORTING_LEDGER.md`,
   guard is `QUEUE_GUARD_ITERATIONS = 100000` in both deliver loops.
   It was kept as the absolute backstop behind the no-progress guard
   rather than removed outright, so the loop can never be unbounded.
+
+### M040-4 — Fault-injection test completion + release (REQ-01/02/03/04/06/07/08/09/10)
+
+- Step 1 audit: the eight fault-injection behaviours the brief
+  requires were already covered by M040-1/2/3 tests — no rewrites,
+  pinned here by name in
+  `tests/test_v040_m4_fault_injection.py::RequiredCoverageAuditTest`
+  so deleting one fails loudly: 100× 0-GPU capacity failures count
+  0 attempts (`test_v040_m1_queue`
+  `.test_100_zero_gpu_capacity_failures_never_exhaust`); 24 h queue
+  crosses the original task deadline (`test_v040_m1_queue`
+  `.test_24h_queue_crosses_original_task_deadline`); two heterogeneous
+  specs share one session (`test_v040_m2_batch_warm`
+  `.test_two_specs_share_one_session`); A spent 21 CU on A100, B still
+  claims (`test_v040_m2_batch_warm`
+  `.test_a_spent_21_cu_on_a100_b_still_claims`) + atomic rebind
+  (`test_rebind_moves_task_run_and_deadline`); whoami transient
+  backoff self-heals (`test_v040_m3_gates`
+  `.test_single_transient_failure_then_success`); single 403 with
+  valid credentials continues (`test_v040_m3_gates`
+  `.test_single_403_with_valid_credentials_continues`); build-time
+  rate=0 uses the ceiling (`test_v040_m3_gates`
+  `.test_rate_zero_uses_ceiling_and_completes`); no false ANOMALY on
+  the DUAL replay (`test_v040_m3_gates`
+  `.test_dual_replay_no_false_anomaly`).
+- Gaps the audit found, closed with 7 new tests in
+  `tests/test_v040_m4_fault_injection.py` (no production code
+  changed in M040-4 — tests and docs only): three heterogeneous
+  specs (seeds 1/2/3, different prompts) share one session, one
+  allocation, three per-spec ledgers/manifests; a warm lease bound
+  to task A claimed by task B — `rebind_session_task` is called with
+  B's ids before the new watchdog starts, the lease record and the
+  `warm_claim_decision` audit both name B (the M040-2 claim test had
+  seeded the lease under the claiming task's own id); queue + warm
+  pool + budget in one batch queue — wave 1 dies on a 0-GPU 503
+  (0 GPU attempts, 60 s cooldown, retry), wave 2 delivers spec A
+  carrying the batch queue deadline into the run, wave 3 never
+  starts because spec B's own ledger is nearly exhausted; a VM
+  restart killing the process mid-attempt leaves A completed / B
+  pending on disk and re-entering the same command resumes B only;
+  TTL clamp + claim audit compose — a 7200 s request clamps to the
+  3600 s effective value, the lease stores the clamped value, the
+  claim succeeds with a `warm_claim_decision` audit event, and an
+  expired lease is invisible to the claim path.
+- Test-design finding (not a code defect): a low live CU balance
+  alone does NOT trip the per-spec budget gate — a task with no
+  ledger yet gets a provisional ledger whose hard stop is baselined
+  on the live balance, so the binding constraint is the spec's own
+  ledger. The queue+warm+budget linkage test therefore seeds spec
+  B's ledger at 29.5 / 30.00 CU spent instead of dropping the live
+  balance.
+- Docs: `README.md` (v0.4.0 status, 1329 tests), this file (v0.4.0
+  release entry + M040-4), `docs/runbooks/production-run.md`
+  (multi-spec batch, warm-pool claim policy + TTL clamp, deliver
+  self-heal flags, the two standard one-click launch templates),
+  `adapters/muse/README.md` (`--max-task-attempts` 1–10, the new
+  queue/batch/warm/restore parameters, the two templates).
+- Tests: full suite **1329 tests, 0 failures, skipped=8** (baseline
+  1322; +7 = 1 coverage audit + 1 three-spec chain + 1 cross-task
+  claim + 2 TTL-claim linkage + 1 queue/warm/budget linkage + 1
+  VM-restart batch resume). Hotfix absorbed: the production
+  2026-12-05 counting hotfix (M040-1) is in main; the production
+  directory's 4-file drift against v0.3.2 is eliminated by the
+  post-release production sync.
+- Known deviations, release-wide (see also the per-module notes
+  above): CI is 5 jobs / 6 checks (the brief says 6 jobs); `--queue-timeout-hours` and `--queue-deadline-utc` combine by
+  earlier-wins (past deadline refused) rather than erroring on any
+  combination; the run-id random suffix went 24-bit → 48-bit in a
+  follow-up fix (PR #25) after the M040-1 queue test exposed a
+  birthday collision in main CI; the old A watchdog process has no
+  pid on disk, so B cannot terminate it — the handover relies on
+  the old watchdog re-reading the rebound record each round; the
+  `guard > max_attempts + 10` threshold named in the brief does not
+  exist in the code (the real backstop is
+  `QUEUE_GUARD_ITERATIONS = 100000` behind the no-progress guard);
+  `docs/module_inventory.md` and `docs/upstream/PORTING_LEDGER.md`
+  still say "60..900" for the warm TTL — both are frozen-hash
+  migration snapshots / v0.3.0 history, left untouched; the live
+  contract text (script header, adapter docstring, controller
+  docstring, argparse help) says 3600.
 
 ### R1 (P0) — ComfyUI `/prompt` tri-state submit idempotency
 

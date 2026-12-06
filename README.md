@@ -31,10 +31,22 @@ Colab GPUs from a Drive-hosted model depot.
 - **Budget (task `h3-ab-20261111`)**: baseline 162.77 CU, max observed
   spent 18.58 CU (2026-11-12T09:49 UTC). Per-task independent 30 CU —
   never cumulative (see `docs/decisions/ADR-001.md`).
-- **Tests in this repo**: 1200 total (1200 via the CI entry point).
-  **1200 pass, 0 failures** (`python tests/run_ci_tests.py`); the
+- **Tests in this repo**: 1329 total (1329 via the CI entry point).
+  **1329 pass, 0 failures** (`python tests/run_ci_tests.py`); the
   plain discovery shows the same 2 asset-gated poster errors below —
   expected, not a regression.
+- **v0.4.0 (2026-12-06)**: M040-1 persistent queueing (0-GPU capacity
+  failures never consume a GPU attempt; queue bounded by queue
+  deadline + 30 CU budget only), M040-2 native same-session
+  multi-spec batch + warm-pool claim fixes (atomic cross-task rebind,
+  14.9 CU fee gate removed under default `attempt-anyway`, keep-warm
+  TTL clamped to 3600 s), M040-3 six false-kill / false-alarm
+  cleanups (whoami backoff, 401/403 true/false discrimination,
+  rate-0 ceiling, custom budgets, deliver self-heal, no false
+  ANOMALY), M040-4 fault-injection completion + release. No Colab GPU
+  was created and no CU was spent for this release; live E2E not yet
+  run; production upgrade follows as a separate step after release
+  (see `CHANGELOG.md`).
 - **v0.3.2 (2026-11-24)**: R1 tri-state `/prompt` idempotency, R2
   tamper-evident delivery + 0-CU local restore, R3 metric F lease
   cross-check + Wilson 95% CI, R4 `EXAMPLE_*` de-identification +
@@ -65,8 +77,8 @@ those two tests with a printed reason. Run the plain discovery locally
 only if the poster asset is present:
 
 ```bash
-python -m unittest discover -s tests -q   # 1200 tests, 2 poster-gated errors in a clean checkout
-python tests/run_ci_tests.py               # 1046 tests, 0 failures, 2 asset-gated skips
+python -m unittest discover -s tests -q   # 1329 tests, 2 poster-gated errors in a clean checkout
+python tests/run_ci_tests.py               # 1329 tests, 0 failures, 2 asset-gated skips
 ```
 
 ## Layout — flat repo root is deliberate (ADR-003)
@@ -135,6 +147,12 @@ python scripts/verify_manifest.py
 
 # LIVE GPU RUN — spends CU, needs explicit operator confirmation + TTY
 ./scripts/run_h3_task.sh --confirm-live --task-spec config/my-task.json --production-task-id <task_id> --run-id h3-<UTC>-<suffix>
+
+# v0.4.0 standard templates (see docs/runbooks/production-run.md)
+# 1. Single spec, persistent queue — waits for a GPU up to 24 h
+./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task>.json --production-task-id <task_id> --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2
+# 2. Multi-spec batch, one session — all specs on the GPU the first spec cold-starts
+./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --production-task-id <batch_id> --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2 --keep-warm-ttl 3600
 ```
 
 ## CI is offline only
