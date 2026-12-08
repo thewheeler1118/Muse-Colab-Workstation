@@ -1,5 +1,76 @@
 # CHANGELOG
 
+## v0.4.1 — 2026-12-08 (TASK-HOTFIX-V041)
+
+Release status: `V041_RELEASE_PUBLISHED` / `OFFLINE_VERIFIED`
+(1337 offline tests, 0 failures, incl. 8 new v0.4.1 tests; GitHub
+Actions 6/6 checks on the PR HEAD) — `V041_LIVE_E2E_NOT_YET_RUN` (no
+GPU session was started, no CU spent for this release; the release
+must be proven live with a NEW task id and a NEW budget ledger after
+release — v0.3.1/v0.3.2 history runs are never force-taken-over by
+the v0.4.1 controller) — production upgrade follows as a separate
+step after release (see `TASK-HOTFIX-V041-PROGRESS.md`).
+
+No budget / safety-constant changes: 30 CU/task, 25 CU/session,
+0.75 CU cleanup reserve, 14400 s cap, TaskLock, tri-state shutdown,
+and the v0.3.1 P0-B strict session pre-registration are unchanged.
+`GPU_ATTEMPT_PLAN` stays `("G4", "G4", "A100_HIGH_MEM")`.
+
+### Watchdog abdication after cross-task warm-pool rebind
+
+- `h3_session_watchdog.py::watch()` re-checks record ownership on
+  every poll, after re-reading the record and before any session
+  query or `should_stop`: when the record names another task (or a
+  new run id) the old watchdog prints a clear handover-abdication
+  log and returns 0 — it can no longer keep polling with the old
+  task's ledger hard-stop and stop a session that now belongs to the
+  new task (the v0.4.0 M040-2 residual: no pid was recorded for the
+  old watchdog, so nothing could retire it).
+- Double insurance: `watch()` records its pid in the ready file and
+  on the managed record (`watchdog_pid`, stamped only while the
+  record still names its own task/run); `rebind_session_task`
+  converges the prior watchdog (SIGTERM, only after /proc cmdline
+  proves the pid really is this session's watchdog, ~2 s wait,
+  zombie-aware) before the record moves, and records
+  `prior_watchdog_pid` / `prior_watchdog_converged` on the rebound
+  record. Convergence is best-effort and never blocks a rebind; the
+  abdication check is the backstop. The controller's
+  `warm_session_rebound` audit event now carries both fields. The
+  stop path needs no change: a stopped record already makes any
+  lingering watchdog exit 0 via the status check.
+- New tests (`tests/test_v041_watchdog_abdication.py`, 8 items):
+  abdication on task rebind and on run-only rebind (no query, no
+  stop, no usage read after handover); the task-book scenario
+  (A spent 18 CU, hard stop 307.86; B spent 16 CU, hard stop 289.86;
+  live 303.86 CU — A's line would kill, B's holds); B's watchdog
+  guarding B's ledger boundary; pid stamping/refusal after rebind;
+  rebind converging a real prior watchdog process; rebind leaving a
+  non-watchdog process alone.
+
+### Hard-coded-date test bomb removed
+
+- `tests/test_v040_m1_queue.py::test_queue_deadline_defaults_and_combination`
+  used the real clock against hard-coded 2026-12-07/08 deadlines and
+  failed CI from 2026-12-08 on (resolver refuses a past deadline).
+  `now` is now a fixed deterministic baseline
+  (2026-12-06 12:00 UTC). Full `tests/` sweep: no other
+  calendar-sensitive hard-coded date — the other 2026-12-07/08
+  literals are pure flag passthrough / record fields / malformed
+  -format cases that never compare against the real clock.
+
+### Batch launch template corrected
+
+- `docs/runbooks/production-run.md`, `adapters/muse/README.md` and
+  `README.md`: the multi-spec batch template no longer carries
+  `--keep-warm-ttl 3600` — a same-command batch runs all specs in
+  order in one session and must stop cleanly 0 s after the last spec
+  (default `--keep-warm-ttl 0`); a 3600 s warm hold would idle-burn
+  up to an hour of CU after the last spec. `--keep-warm-ttl` remains
+  the explicit opt-in for arming a warm pool for a LATER, separate
+  task to claim (unchanged section). Both one-click templates now
+  include `--authorize-new-task` (new task ids only; omit when
+  resuming an existing task).
+
 ## v0.4.0 — 2026-12-06 (TASK-RELEASE-V040)
 
 Release status: `V040_RELEASE_PUBLISHED` / `OFFLINE_VERIFIED`

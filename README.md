@@ -31,10 +31,18 @@ Colab GPUs from a Drive-hosted model depot.
 - **Budget (task `h3-ab-20261111`)**: baseline 162.77 CU, max observed
   spent 18.58 CU (2026-11-12T09:49 UTC). Per-task independent 30 CU —
   never cumulative (see `docs/decisions/ADR-001.md`).
-- **Tests in this repo**: 1329 total (1329 via the CI entry point).
-  **1329 pass, 0 failures** (`python tests/run_ci_tests.py`); the
+- **Tests in this repo**: 1337 total (1337 via the CI entry point).
+  **1337 pass, 0 failures** (`python tests/run_ci_tests.py`); the
   plain discovery shows the same 2 asset-gated poster errors below —
   expected, not a regression.
+- **v0.4.1 (2026-12-08)**: watchdog abdication after cross-task
+  warm-pool rebind (old watchdog exits 0 on its next poll instead of
+  stopping the new task's GPU; prior watchdog pid recorded and
+  converged on rebind), hard-coded-date test bomb removed, batch
+  launch template corrected (no `--keep-warm-ttl 3600` by default).
+  No Colab GPU was created and no CU was spent for this release;
+  live E2E not yet run; production upgrade follows as a separate step
+  after release (see `CHANGELOG.md`).
 - **v0.4.0 (2026-12-06)**: M040-1 persistent queueing (0-GPU capacity
   failures never consume a GPU attempt; queue bounded by queue
   deadline + 30 CU budget only), M040-2 native same-session
@@ -77,8 +85,8 @@ those two tests with a printed reason. Run the plain discovery locally
 only if the poster asset is present:
 
 ```bash
-python -m unittest discover -s tests -q   # 1329 tests, 2 poster-gated errors in a clean checkout
-python tests/run_ci_tests.py               # 1329 tests, 0 failures, 2 asset-gated skips
+python -m unittest discover -s tests -q   # 1337 tests, 2 poster-gated errors in a clean checkout
+python tests/run_ci_tests.py               # 1337 tests, 0 failures, 2 asset-gated skips
 ```
 
 ## Layout — flat repo root is deliberate (ADR-003)
@@ -150,9 +158,15 @@ python scripts/verify_manifest.py
 
 # v0.4.0 standard templates (see docs/runbooks/production-run.md)
 # 1. Single spec, persistent queue — waits for a GPU up to 24 h
-./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task>.json --production-task-id <task_id> --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2
-# 2. Multi-spec batch, one session — all specs on the GPU the first spec cold-starts
-./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --production-task-id <batch_id> --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2 --keep-warm-ttl 3600
+#    (--authorize-new-task only for a NEW task id with no ledger yet;
+#    omit it when resuming an existing task.)
+./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task>.json --production-task-id <task_id> --authorize-new-task --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2
+# 2. Multi-spec batch, one session — all specs on the GPU the first spec cold-starts;
+#    the session stops cleanly 0 s after the last spec (default --keep-warm-ttl 0).
+#    Do NOT add --keep-warm-ttl 3600 here: it would idle-burn up to an hour after
+#    the last spec. --keep-warm-ttl is only for arming a warm pool for a LATER,
+#    separate task to claim.
+./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --production-task-id <batch_id> --authorize-new-task --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2
 ```
 
 ## CI is offline only

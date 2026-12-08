@@ -80,11 +80,21 @@ The adapter emits these through `scripts/run_h3_task.sh` (see
 
 1. **Single spec, persistent queue:**
 
-   `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task>.json --production-task-id <task_id> --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2`
+   `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task>.json --production-task-id <task_id> --authorize-new-task --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2`
 
-2. **Multi-spec batch, one session:**
+   (`--authorize-new-task` only for a NEW task id with no ledger yet;
+   omit it when resuming an existing task.)
 
-   `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --production-task-id <batch_id> --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2 --keep-warm-ttl 3600`
+2. **Multi-spec batch, one session:** every spec runs in order on
+   the GPU the first spec cold-starts; the session stops cleanly 0 s
+   after the last spec finishes (default `--keep-warm-ttl 0`). Do NOT
+   add `--keep-warm-ttl 3600` here: it would leave the session idling
+   warm for up to an hour after the last spec, burning CU for nothing.
+   `--keep-warm-ttl` is only for arming a warm pool for a LATER,
+   separate task to claim (see `docs/runbooks/production-run.md`,
+   "Warm-pool claim").
+
+   `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --production-task-id <batch_id> --authorize-new-task --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2`
 
 ## Launch scheduling (v0.3.2 R6)
 
