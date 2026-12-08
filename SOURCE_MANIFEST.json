@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-12-06",
+  "generated_utc": "2026-12-08",
   "source": "~/workspace/Muse_Colab_H3_Drive_v3/ (production baseline; verbatim copies SHA-256-verified at migration)",
   "note": "Every file in this repo except SOURCE_MANIFEST.json itself. Regenerate after any change; verify with scripts/verify_manifest.py. Excluded by policy and therefore absent: model weights, poster binary, MP4s, live ledgers/sessions/depot state, .venv, __pycache__.",
   "files": [
@@ -41,8 +41,8 @@
     },
     {
       "path": "CHANGELOG.md",
-      "size_bytes": 70963,
-      "sha256": "932cd85ddba165056f6c1baaa3413ea65b8ad8531df2fdda2819233471fe4a6d",
+      "size_bytes": 74819,
+      "sha256": "8b5926cda94d738f15bfe3ffc5111e08039c434513557ca7f1608cea07a457c6",
       "role": "Supporting file"
     },
     {
@@ -53,8 +53,8 @@
     },
     {
       "path": "README.md",
-      "size_bytes": 10355,
-      "sha256": "f54d709c64e208b89b845eda5ded4eab69e978e03b34258d8b3409b8273b5709",
+      "size_bytes": 11270,
+      "sha256": "f28f2379b5d4d6603ed46f24a3fe528d23249f814f14ac601a95e4b272636667",
       "role": "Supporting file"
     },
     {
@@ -65,8 +65,8 @@
     },
     {
       "path": "adapters/muse/README.md",
-      "size_bytes": 6155,
-      "sha256": "6ac368f070d92064fe0133920df9c1dff6505717c5afffc8fe43c428d8fe400a",
+      "size_bytes": 6753,
+      "sha256": "b8f98304c560b831ede00f89d1db3e026a92f8ea9a592b679045f98a96a2ae54",
       "role": "Supporting file"
     },
     {
@@ -533,8 +533,8 @@
     },
     {
       "path": "docs/runbooks/production-run.md",
-      "size_bytes": 11557,
-      "sha256": "765005c968c2cea0c3a884e5ba4173deab240986aa0c79e529f96e8d2ead1800",
+      "size_bytes": 11997,
+      "sha256": "42b68f8817733d9f98c8734faa47c703fbe6e14d3df747c515e6fc57c9606f65",
       "role": "Documentation / evidence"
     },
     {
@@ -671,8 +671,8 @@
     },
     {
       "path": "h3_controller.py",
-      "size_bytes": 443404,
-      "sha256": "fcfd672b5d01457eb14a9ecc728b6b13adf1e9fc4b2b1ee5dea6394616823be4",
+      "size_bytes": 443724,
+      "sha256": "8a893ab19ffe6b66458329597545379c72d4608be493ecd562804cf42c896d97",
       "role": "Run orchestration: preflight, allocation, mount, worker exec, download, stop"
     },
     {
@@ -797,8 +797,8 @@
     },
     {
       "path": "h3_session_watchdog.py",
-      "size_bytes": 33837,
-      "sha256": "1e05b1d42cd5c57a024eddd32f8d02021967131cd03c71eb66f8cfc1d03a339b",
+      "size_bytes": 40293,
+      "sha256": "38b2eb3a4a722adb2c8db756e92b3a890e0ce0dc2f8ff10832923fa8e065799f",
       "role": "Managed-session registry, deadline watchdog, stop + reconcile"
     },
     {
@@ -1403,8 +1403,8 @@
     },
     {
       "path": "tests/test_v040_m1_queue.py",
-      "size_bytes": 27928,
-      "sha256": "e97bc3189dca961790c5d62fcba244e8d920e00206dece770f4f42b5f81f31c8",
+      "size_bytes": 28321,
+      "sha256": "3a54d97db47ba38c7b511ceaf218171916c0d2c14577445efb35ed0537f6ea12",
       "role": "Tests"
     },
     {
@@ -1423,6 +1423,12 @@
       "path": "tests/test_v040_m4_fault_injection.py",
       "size_bytes": 29578,
       "sha256": "4af59bb84ea66e9a6b087dd485eda1f96367f09de39e71231ef0d615f115a684",
+      "role": "Tests"
+    },
+    {
+      "path": "tests/test_v041_watchdog_abdication.py",
+      "size_bytes": 13236,
+      "sha256": "725bdf57e5c34ac4b223d8da515ee52b91bc3570405f757e4b093b35a6c4dda1",
       "role": "Tests"
     },
     {

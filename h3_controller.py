@@ -6684,7 +6684,12 @@ def _try_claim_warm_session(
             record({"event": "warm_session_rebound", "session": sid,
                     "run_id": args.run_id,
                     "production_task_id": args.production_task_id,
-                    "deadline_utc": new_deadline})
+                    "deadline_utc": new_deadline,
+                    # v0.4.1: which prior watchdog pid was converged
+                    # (None when the record carried no pid).
+                    "prior_watchdog_pid": rebound.get("prior_watchdog_pid"),
+                    "prior_watchdog_converged":
+                        rebound.get("prior_watchdog_converged")})
         try:
             update_session_deadline(sid, new_deadline)
         except Exception:  # noqa: BLE001

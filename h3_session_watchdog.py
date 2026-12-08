@@ -24,6 +24,7 @@ import datetime
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -249,6 +250,19 @@ def rebind_session_task(session_id: str, production_task_id: str, run_id: str,
             f"rebind_session_task deadline is not a parseable UTC timestamp: "
             f"{deadline_utc!r}") from None
 
+    # v0.4.1: converge the prior task's watchdog BEFORE the record
+    # moves, so there is no window in which the old watchdog can still
+    # act on the session with the old task's ledger. Convergence is
+    # best-effort and never blocks the rebind: if the old process
+    # cannot be confirmed or signalled, the abdication check in
+    # watch()'s poll loop is the backstop (it exits 0 on the next
+    # poll once it sees the new task id).
+    old_rec = next(
+        (s for s in load_managed_sessions(path)
+         if s.get("session_id") == session_id), None)
+    old_pid = (old_rec or {}).get("watchdog_pid")
+    converged = _converge_prior_watchdog(old_pid, session_id)
+
     def _rebind(s: dict) -> bool:
         if s.get("status") != "active":
             return False
@@ -256,6 +270,12 @@ def rebind_session_task(session_id: str, production_task_id: str, run_id: str,
         s["run_id"] = run_id
         s["deadline_utc"] = deadline_utc
         s["rebound_at_utc"] = _utc_now()
+        # The old watchdog no longer owns this session: drop its pid so
+        # no later reader mistakes it for the new task's watchdog. The
+        # new watchdog stamps its own pid when it starts (v0.4.1).
+        s["prior_watchdog_pid"] = old_pid
+        s["prior_watchdog_converged"] = converged
+        s["watchdog_pid"] = None
         return True
 
     rec, changed = _mutate_session(session_id, path, _rebind)
@@ -605,6 +625,103 @@ def reconcile_on_startup(colab_auth: str = "adc", path: Path = STATE_PATH) -> di
             "checked_at_utc": _utc_now()}
 
 
+def _is_watchdog_process(pid: int, session_id: str) -> bool:
+    """True when `pid` is a live h3_session_watchdog process for this
+    session (v0.4.1). The /proc cmdline must name this module AND the
+    session id, so a recycled pid belonging to another process is never
+    mistaken for the prior watchdog. Non-POSIX platforms have no /proc:
+    there the check fails closed (no convergence by signal)."""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as fp:
+            cmdline = fp.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return False
+    return "h3_session_watchdog" in cmdline and session_id in cmdline
+
+
+def _pid_is_gone(pid: int) -> bool:
+    """True when `pid` no longer exists, or is a zombie (already dead,
+    awaiting reap — kill(pid, 0) still succeeds on zombies, so the
+    /proc state check is what makes convergence observable)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, PermissionError):
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fp:
+            stat = fp.read().decode("utf-8", "replace")
+    except OSError:
+        return True
+    rparen = stat.rfind(")")
+    if rparen == -1:
+        return False
+    fields = stat[rparen + 2:].split()
+    return bool(fields) and fields[0] == "Z"
+
+
+def _converge_prior_watchdog(pid, session_id: str) -> bool:
+    """Best-effort gentle convergence of a prior task's watchdog
+    process (v0.4.1, second layer of the abdication fix).
+
+    Sends SIGTERM to the recorded watchdog pid — but only after the
+    /proc cmdline proves it really is this session's watchdog — and
+    waits up to ~2 s for it to exit. Returns True when the process is
+    gone (already dead counts as converged); False when there is no
+    pid, the pid is not this session's watchdog, or it is still alive
+    after the wait. Never raises: convergence must never block a
+    rebind — the abdication check in watch()'s poll loop is the
+    backstop that makes a surviving old watchdog exit harmless."""
+    if not pid:
+        return False
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if not _is_watchdog_process(pid, session_id):
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except (OSError, PermissionError):
+        return False
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if _pid_is_gone(pid):
+            return True
+        time.sleep(0.05)
+    return _pid_is_gone(pid)
+
+
+def _stamp_watchdog_pid(session_id: str, bound_task: str, bound_run_id: str,
+                        path: Path = STATE_PATH) -> bool:
+    """Record this watchdog process's pid on the managed record
+    (v0.4.1). Stamps only while the record still names the task/run
+    this watchdog is bound to: a concurrent rebind between the
+    startup read and this write must not leave the new task's record
+    pointing at the old watchdog's pid. Returns True when stamped."""
+    pid = os.getpid()
+
+    def _stamp(s: dict) -> bool:
+        if s.get("status") != "active":
+            return False
+        if bound_task and s.get("production_task_id") \
+                and s["production_task_id"] != bound_task:
+            return False
+        if bound_run_id and s.get("run_id") \
+                and s["run_id"] != bound_run_id:
+            return False
+        s["watchdog_pid"] = pid
+        return True
+
+    _rec, changed = _mutate_session(session_id, path, _stamp)
+    return changed
+
+
 def watch(session_id: str, colab_auth: str = "adc", poll_sec: int = 60,
           production_task_id: str = "", ready_path: Path | None = None) -> int:
     """Poll until the managed session's deadline / hard-stop, then stop it.
@@ -624,6 +741,7 @@ def watch(session_id: str, colab_auth: str = "adc", poll_sec: int = 60,
         print(f"watchdog: no managed record for {session_id}", file=sys.stderr)
         return 1
     bound_task = production_task_id or rec.get("production_task_id", "")
+    bound_run_id = rec.get("run_id") or ""
     if rec.get("production_task_id") and production_task_id and rec["production_task_id"] != production_task_id:
         print(f"watchdog: task mismatch for {session_id}: record {rec['production_task_id']} != {production_task_id}",
               file=sys.stderr)
@@ -648,7 +766,14 @@ def watch(session_id: str, colab_auth: str = "adc", poll_sec: int = 60,
             "deadline_utc": rec.get("deadline_utc"),
             "ready_at_utc": _utc_now(),
             "ledger_path": str(LEDGER_PATH),
+            # v0.4.1: the live pid, so a later rebind can converge
+            # this watchdog instead of leaving it to abdicate on its
+            # next poll.
+            "watchdog_pid": os.getpid(),
         })
+    # v0.4.1: stamp the pid on the managed record too (same guard as
+    # the ready file: only while the record still names our task/run).
+    _stamp_watchdog_pid(session_id, bound_task, bound_run_id)
     ledger = None
     if LEDGER_PATH.exists():
         from h3_budget import _validate_ledger
@@ -665,6 +790,28 @@ def watch(session_id: str, colab_auth: str = "adc", poll_sec: int = 60,
             return 1
         if rec.get("status") != "active":
             print(f"watchdog: {session_id} already {rec.get('status')}")
+            return 0
+        # v0.4.1 (TASK-HOTFIX-V041): abdication check. If the record
+        # was rebound to another task/run while this watchdog was
+        # polling, this watchdog no longer owns the session: exit 0
+        # cleanly at once. It must NEVER keep polling with the old
+        # task's ledger hard-stop and stop a session that now belongs
+        # to the new task — that is the cross-task warm-pool hazard
+        # (A spent past its hard stop, B still inside its own budget).
+        # The check runs before any session query or should_stop, so
+        # the old watchdog cannot act on the session at all after the
+        # handover.
+        if bound_task and rec.get("production_task_id") \
+                and rec["production_task_id"] != bound_task:
+            print(f"watchdog: {session_id} rebound from task {bound_task} "
+                  f"to {rec['production_task_id']} (run {rec.get('run_id')}); "
+                  "abdicating", flush=True)
+            return 0
+        if bound_run_id and rec.get("run_id") \
+                and rec["run_id"] != bound_run_id:
+            print(f"watchdog: {session_id} rebound from run {bound_run_id} "
+                  f"to {rec['run_id']} (task {rec.get('production_task_id')}); "
+                  "abdicating", flush=True)
             return 0
         state = query_session_state(session_id, colab_auth=colab_auth)
         if state is SessionState.STOPPED:

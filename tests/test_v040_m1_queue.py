@@ -117,7 +117,13 @@ class QueueResolverTest(unittest.TestCase):
 
     def test_queue_deadline_defaults_and_combination(self):
         # Second precision: the deadline format has no microseconds.
-        now = _dt.now(timezone.utc).replace(microsecond=0)
+        # v0.4.1: `now` is a FIXED deterministic baseline, never the
+        # real clock — the old `_dt.now(timezone.utc)` made the
+        # hard-coded 2026-12-07/08 deadlines expire on 2026-12-08 and
+        # fail CI from that day on (the resolver refuses a deadline
+        # already in the past). All explicit deadlines below stay in
+        # the future relative to this baseline.
+        now = _dt(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
         # Neither given, no default: no queue deadline.
         self.assertIsNone(hc.resolve_queue_deadline(self._ns(), now=now))
         # Default applies (deliver: 24 h).
