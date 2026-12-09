@@ -816,6 +816,11 @@ class ControllerFaultTest(unittest.TestCase):
         # run records the degradation as a transient and still completes.
         h = self.h
         h.job_probe_states = ["MUSE_H3_JOB_STATE_MISSING"] * 3
+        # v0.4.2 M042-2: the degraded escape queries session liveness
+        # once (ACTIVE) before the live probe; the stop path then needs
+        # ACTIVE (issue the stop) + STOPPED (verify it).
+        h.query_plan = [SessionState.ACTIVE, SessionState.ACTIVE,
+                        SessionState.STOPPED]
         result = h.run()
         self.assertEqual(h.manifest_state()[0], "TASK_COMPLETED")
         self.assertEqual(result["delivery"]["drive_file_id"], "drive-file-1")
@@ -1193,6 +1198,14 @@ class WorkerFaultTest(unittest.TestCase):
         # time (3600 s, mocked allowed_runtime_seconds) arrives fast.
         h = self.h
         h.job_probe_states = ["MUSE_H3_JOB_STATE_MISSING"] * 200
+        # v0.4.2 M042-2: every degraded retry now queries session
+        # liveness once (the fast escape). The fake clock advances
+        # 60 s per sleep against a 3600 s wall time, so ~59 escapes
+        # run before the wall time hits; the session must read ACTIVE
+        # through all of them, then ACTIVE (issue the stop) + STOPPED
+        # (verify it) in the finally.
+        h.query_plan = ([SessionState.ACTIVE] * 60
+                        + [SessionState.STOPPED] * 5)
         now = [time.monotonic()]
 
         def _sleep(s):

@@ -1,5 +1,134 @@
 # CHANGELOG
 
+## v0.4.2 — 2026-12-09 (TASK-RELEASE-V042)
+
+Release status: `V042_RELEASE_PUBLISHED` / `OFFLINE_VERIFIED`
+(1393 offline tests, 0 failures, incl. 56 new v0.4.2 tests; GitHub
+Actions 6/6 checks on the PR HEAD) — `V042_LIVE_E2E_NOT_YET_RUN` (no
+GPU session was started, no CU spent for this release; the release
+must be proven live with a NEW task id and a NEW budget ledger after
+release — v0.3.1/v0.3.2 history runs are never force-taken-over by
+the v0.4.2 controller) — production upgrade follows as a separate
+step after release (see `TASK-RELEASE-V042-PROGRESS.md`).
+
+No budget / safety-constant changes: 30 CU/task, 25 CU/session,
+0.75 CU cleanup reserve, 14400 s cap, TaskLock, tri-state shutdown,
+and the v0.3.1 P0-B strict session pre-registration are unchanged.
+`GPU_ATTEMPT_PLAN` stays `("G4", "G4", "A100_HIGH_MEM")`.
+
+### M042-1 — batch self-heal + outer-finally exception context + archive-recovery de-noise
+
+- `_deliver_batch` scans still-pending specs for non-terminal Runs
+  with real execution evidence (a session id, or a stage at/after
+  `GPU_ALLOCATED`) and resumes them before queueing a new GPU: a
+  worker that already direct-uploaded to Drive with the session
+  stopped recovers 0-CU from the Drive archive instead of re-queueing
+  a fresh GPU (the Hua Di Wei Long Full case, covered by a dedicated
+  end-to-end regression test).
+- A wave that fails before any real GPU closes its pre-built
+  `TASK_AUTHORIZED` manifests as FAILED with the note "0-GPU
+  allocation failed before session creation"; `_attempts_used` stays
+  0 and the orphans never block a later `_resume_one` or audit.
+- The batch loop records per-run exceptions (`last_spec_exc`); the
+  outer finally no longer relies only on `sys.exc_info()` (the inner
+  `continue` cleared it). A run that failed before
+  `INFERENCE_COMPLETED` is FAILED with the real `last_error`; a run
+  that reached `INFERENCE_COMPLETED` and then exited on a poll
+  timeout (`TimeoutError` only — a content failure such as an
+  interrupted download or undecodable MP4 is FAILED at once) with the
+  session stopped stays non-terminal `GPU_STOP_CONFIRMED` for the
+  next Drive self-heal, with the caught exception in
+  `transient_error` plus a `BATCH_SPEC_FAILED_AFTER_INFERENCE` audit
+  event, never silently blank.
+- `recover_from_drive_archive` from an already-stopped run
+  (`GPU_STOP_CONFIRMED` or later) writes only artifacts and
+  `session_state="STOPPED"` — it no longer requests the backward
+  `VIDEO_VALIDATED` / `ARTIFACT_DURABLE` moves, so the benign
+  recovery path logs no refused-backward-move ANOMALY.
+- Fix found by the new tests: `_resume_run_inner` passed an
+  undefined `spec` to `wait_for_worker` on the still-running path
+  (`NameError`); it now rebuilds the spec from the manifest
+  (`_spec_from_manifest`) before the poll loop.
+
+### M042-2 — wait_for_worker dual fast-escape on probe loss
+
+- Once the worker poll is degraded (3 consecutive failures), every
+  retry first runs two control-plane checks that never depend on
+  `colab exec`: session liveness (`query_session_state` — a confirmed
+  STOPPED session raises at once instead of spinning until the
+  budget wall time) and, when the run passed `MODELS_READY`, a Drive
+  direct-upload probe (`Muse-H3-Video-Outputs/<run_id>/<variant>.mp4`
+  downloaded to a temp file, fully validated, atomically landed —
+  the run recovers as `recovered_during_degraded_poll`, skipping the
+  exec-dependent output check / download). In batch mode the
+  remaining specs are then marked `session_exhausted` for the next
+  wave, since the exec channel is lost.
+- Two existing fault-injection tests script their session-query plan
+  explicitly now (`test_control_channel_disconnect`,
+  `test_transient_poll_failures_recover`): the escape consumes liveness
+  queries during polling, so the plan must read ACTIVE through the
+  polling phase and STOPPED only at the stop verification.
+
+### M042-3 — dynamic session-deadline refresh
+
+- A session built while the billing table had not ticked yet starts
+  with the conservative rate ceiling (14.0 CU/h) as its watchdog hard
+  deadline (~2h05m). Once the first real positive rate
+  (`0 < live_rate <= max_rate_cu_h`) is read — after the first
+  subtask completes, or when the batch enters a later subtask's
+  budget recalc — the deadline is recomputed from the measured rate,
+  CU already spent, the per-session cap, the subtask ledger
+  hard-stop, and the 14400 s lifetime cap, and the watchdog record +
+  GPU lease + ledger are updated synchronously. A failed refresh
+  never raises and never kills the run.
+
+### M042-4 — same-batch VRAM keep-alive + budget passthrough + batch ledger/queue metrics fixes
+
+- In a multi-spec batch the first N-1 specs' remote `task.json`
+  carries `keep_warm_ttl_sec` of max(user TTL, 300), so the resident
+  ComfyUI `:8188` + VRAM weights survive the spec switch (saves the
+  ~80 s reload of the 40 GB models; ephemeral tokens are still wiped
+  on worker exit). The last spec and the session-level warm-pool arm
+  strictly keep the user-set value (default 0, immediate stop).
+- `scripts/run_h3_task.sh` parses, validates (positive; per-session
+  <= project) and forwards `--project-budget-cu` /
+  `--per-session-budget-cu`; `adapters/muse/adapter.py`
+  `Authorization` gains the optional `project_budget_cu` /
+  `per_session_budget_cu` fields (`None` omits the flag; rejects
+  bool, non-numeric, <= 0, NaN/Inf, and per-session > project).
+  Batch semantics: per-spec independent ledger cap
+  (`--project-budget-cu`, default 30 CU) + shared single-session cap
+  (`--per-session-budget-cu`, default 25 CU); e.g. 4+ same-machine
+  runs may explicitly pass `--project-budget-cu 40
+  --per-session-budget-cu 35`. The controller re-checks both against
+  the task ledger as the final review.
+- The batch cold-path reconcile now passes the spec-0 ledger path,
+  never the batch-id `LEDGER_PATH` (no more fake batch ledger file
+  mis-writing `production_task_id` as spec A). Each completed spec's
+  result and ledger record `spec_observed_delta_cu` (live-balance
+  delta across that spec). The wave-failure metric unwraps the
+  allocation-loop wrapper ("GPU allocation failed (...): ...;
+  exhausted N round(s)") to the real class (e.g.
+  `CAPACITY_TRANSIENT`) instead of uniform `UNKNOWN_FATAL`.
+
+### M042-5 — VM-restart-resilient queue guardian
+
+- `_save_queue_state` persists the task's idempotent `reentry`
+  parameters (spec paths + public scheduling parameters only —
+  never a token/secret, never `--authorize-new-task`, never
+  `--run-id`; the ledger already exists on re-entry, so omitting
+  `--authorize-new-task` is safe-idempotent).
+- New executable `scripts/ensure_queue_alive.sh`: `--check`
+  (relaunches a still-`queueing` task only when its deadline has not
+  passed and its TaskLock is not held by an active controller;
+  delivered / paused / `queue_timeout` / failed, a held lock, a past
+  deadline, or a state without reentry parameters all return 0
+  silently), `--pause <task>` (atomically sets the queue status to
+  `paused`), `--unpause <task>` (restores `queueing` from `paused`
+  only). Standard `*/5 * * * *` / `@reboot` hookup is documented in
+  `docs/runbooks/production-run.md`; no live cron is mounted by this
+  release.
+
 ## v0.4.1 — 2026-12-08 (TASK-HOTFIX-V041)
 
 Release status: `V041_RELEASE_PUBLISHED` / `OFFLINE_VERIFIED`

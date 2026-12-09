@@ -49,6 +49,7 @@ from h3_budget import (
     choose_gpu_candidate,
     classify_allocation_error,
     classify_allocation_failure,
+    classify_wrapped_allocation_error,
     compute_backoff_delay,
     estimate_unbilled_cu,
     effective_balance_cu,
@@ -2197,6 +2198,118 @@ def _update_gpu_lease_deadline(session: str, stop_deadline_utc: str) -> None:
         raise last_error
 
 
+def _maybe_refresh_session_deadline(ctx: dict, *, live_rate, live_balance_cu,
+                                    session_spent_cu: float = 0.0) -> str | None:
+    """Dynamically refresh the watchdog + lease session deadline once a
+    real positive burn rate appears (v0.4.2 M042-3).
+
+    The session was built while the billing table had not ticked yet, so
+    its initial deadline used the conservative rate ceiling (the GPU's
+    max_rate_cu_h, 14.0 CU/h) — a hard deadline ~2h05m in, far earlier
+    than the budget allows at the real rate. Once the first real
+    positive rate ``0 < live_rate <= args.max_rate_cu_h`` is read, the
+    legal remaining time is recomputed from that rate, the CU already
+    spent, the per-session budget cap, the current subtask ledger
+    hard-stop, and the session physical lifetime cap (started_at +
+    MAX_SESSION_SECONDS = 14400 s); the watchdog record and the GPU
+    lease are then updated synchronously, plus the in-memory and ledger
+    session_deadline_utc, so the controller poll window and the watchdog
+    hard deadline stay in sync and never cross any budget or 4 h
+    lifetime red line.
+
+    ``ctx`` is the mutable refresh context _run_variant_inner builds
+    after allocation: {"session", "args", "ledger", "ledger_path",
+    "session_started_at_utc", "current_deadline_utc", "lagging",
+    "refreshed"}. Returns the new deadline ISO string, or None when no
+    refresh applies (not lagging, already refreshed, no real rate, or
+    the recompute refuses). A failed refresh never raises and never
+    kills the run: the old (conservative) deadline still stands, and
+    the failure is recorded."""
+    if not isinstance(ctx, dict) or ctx.get("refreshed") \
+            or not ctx.get("lagging"):
+        return None
+    try:
+        rate = float(live_rate)
+    except (TypeError, ValueError):
+        return None
+    args = ctx.get("args")
+    max_rate = float(getattr(args, "max_rate_cu_h", 14.0)) \
+        if args is not None else 14.0
+    if rate <= 0 or rate > max_rate:
+        return None
+    session = ctx.get("session")
+    if not session:
+        return None
+    ledger = ctx.get("ledger") or {}
+    try:
+        budget_sec = allowed_runtime_seconds(
+            rate, live_balance_cu, ledger,
+            session_spent_cu=float(session_spent_cu or 0.0), unbilled_cu=0.0)
+    except Exception as e:  # noqa: BLE001 - the recompute refuses; keep the old deadline
+        record({"event": "session_deadline_refresh_skipped",
+                "session": session, "rate_cu_h": rate,
+                "error": str(e)[:200]})
+        return None
+    max_wall = int(getattr(args, "max_wall_sec", MAX_SESSION_SECONDS)) \
+        if args is not None else MAX_SESSION_SECONDS
+    budget_sec = min(budget_sec, max_wall)
+    started = ctx.get("session_started_at_utc")
+    if started:
+        try:
+            st_dt = datetime.datetime.fromisoformat(
+                str(started).replace("Z", "+00:00"))
+            if st_dt.tzinfo is None:
+                st_dt = st_dt.replace(tzinfo=datetime.timezone.utc)
+            remaining_lifetime = int(
+                MAX_SESSION_SECONDS
+                - (datetime.datetime.now(datetime.timezone.utc) - st_dt).total_seconds())
+            budget_sec = min(budget_sec, remaining_lifetime)
+        except ValueError:
+            pass
+    if budget_sec < 300:
+        record({"event": "session_deadline_refresh_skipped",
+                "session": session, "rate_cu_h": rate,
+                "error": f"recomputed wall time {budget_sec}s < 300s floor"})
+        return None
+    old_deadline = ctx.get("current_deadline_utc")
+    new_deadline = (datetime.datetime.now(datetime.timezone.utc)
+                    + datetime.timedelta(seconds=budget_sec))
+    new_iso = new_deadline.isoformat()
+    if old_deadline is not None and new_iso == str(old_deadline):
+        ctx["refreshed"] = True
+        return None
+    try:
+        from h3_session_watchdog import update_session_deadline
+
+        update_session_deadline(session, new_iso)
+    except Exception as e:  # noqa: BLE001 - refresh must not kill the run
+        record({"event": "session_deadline_refresh_failed",
+                "session": session, "rate_cu_h": rate,
+                "error": str(e)[:200]})
+        return None
+    try:
+        _update_gpu_lease_deadline(session, new_iso)
+    except Exception as e:  # noqa: BLE001 - watchdog moved; lease divergence is recorded
+        record({"event": "session_deadline_lease_refresh_failed",
+                "session": session, "rate_cu_h": rate,
+                "deadline_utc": new_iso, "error": str(e)[:200]})
+        return None
+    try:
+        ledger["session_deadline_utc"] = new_iso
+    except Exception:  # noqa: BLE001 - in-memory ledger annotation is best-effort
+        pass
+    _record_queue_deadlines_in_ledger(
+        getattr(args, "production_task_id", "") if args is not None else "",
+        session_deadline_utc=new_iso)
+    ctx["current_deadline_utc"] = new_iso
+    ctx["refreshed"] = True
+    record({"event": "session_deadline_refreshed",
+            "session": session, "rate_cu_h": rate,
+            "old_deadline_utc": old_deadline, "new_deadline_utc": new_iso,
+            "budget_sec": budget_sec})
+    return new_iso
+
+
 def _confirm_gpu_lease_stopped(session: str) -> None:
     """Best-effort: mark the lease stopped after a confirmed stop
     (TASK-006 P0-C). Never raises; a failure is an audit event only —
@@ -2832,7 +2945,7 @@ def _inspect_live(run_id: str | None = None, retries: int = 3) -> dict:
 def wait_for_worker(session: str, run_id: str, variant: str,
                     deadline_monotonic: float, poll_interval_sec: int = 60,
                     degraded_after_failures: int = 3,
-                    on_state=None) -> dict:
+                    on_state=None, spec=None) -> dict:
     """Poll the detached worker until VIDEO_READY. Returns the final
     worker state. Raises on worker FAILED, on the budget wall time, on
     an unknown stage, or on a state record that belongs to another run.
@@ -2842,9 +2955,18 @@ def wait_for_worker(session: str, run_id: str, variant: str,
     polling CONTINUES until the budget wall time — a network timeout
     is not a task failure. The watchdog still enforces the deadline
     on its own poll loop while the channel is down, so the extended
-    retry cannot burn past the deadline."""
+    retry cannot burn past the deadline.
+
+    v0.4.2 M042-2: once degraded, before each retry the two
+    control-plane escape checks in _degraded_poll_escape run (they
+    never depend on `colab exec`): a confirmed STOPPED session raises
+    at once instead of spinning until the budget wall time, and a
+    worker direct-upload already on Drive raises DegradedPollRecovered
+    carrying the validated local MP4. `spec` (when given) supplies
+    the expected frames / fps / output size for that validation."""
     failures = 0
     degraded = False
+    last_stage = None
     while True:
         if time.monotonic() > deadline_monotonic:
             raise TimeoutError(
@@ -2863,6 +2985,9 @@ def wait_for_worker(session: str, run_id: str, variant: str,
                     run_id,
                     transient_error=f"worker poll degraded after {failures} "
                                     f"consecutive failures: {e}"[:500])
+            if degraded:
+                _degraded_poll_escape(session, run_id, variant, spec,
+                                      last_stage)
             time.sleep(poll_interval_sec)
             continue
         failures = 0
@@ -2871,6 +2996,7 @@ def wait_for_worker(session: str, run_id: str, variant: str,
             raise RuntimeError(
                 f"Worker state belongs to another run: {state.get('run_id')!r}/"
                 f"{state.get('variant')!r}, expected {run_id}/{variant}")
+        last_stage = state.get("stage")
         if on_state is not None:
             on_state(state)
         stage = state.get("stage")
@@ -2884,6 +3010,209 @@ def wait_for_worker(session: str, run_id: str, variant: str,
         if stage not in JOB_STAGE_TO_MANIFEST_STAGE:
             raise RuntimeError(f"Unknown worker job stage: {stage!r}")
         time.sleep(poll_interval_sec)
+
+
+class DegradedPollRecovered(RuntimeError):
+    """The worker poll channel is lost, but the finished MP4 was
+    already recovered 0-CU from the worker's Drive direct-upload
+    (v0.4.2 M042-2). Carries the validated local video info plus the
+    Drive identity so the caller can finish the run without any
+    further colab-exec-dependent check or download."""
+
+    def __init__(self, run_id: str, variant: str, recovered: dict):
+        super().__init__(
+            f"Worker poll degraded but the finished MP4 was recovered "
+            f"from Drive for run {run_id} (0 GPU, no new session)")
+        self.run_id = run_id
+        self.variant = variant
+        self.recovered = recovered or {}
+        self.video = self.recovered.get("video") or {}
+        self.drive_file_id = self.recovered.get("drive_file_id")
+        self.drive_output_folder_id = self.recovered.get(
+            "drive_output_folder_id")
+
+
+def _poll_session_liveness(session: str):
+    """One control-plane session query for the degraded-poll escape
+    (v0.4.2 M042-2). Never a `colab exec`: query_session_state reads
+    the server session list. Returns a SessionState (ACTIVE / STOPPED
+    / UNKNOWN). Kept as a module-level seam so offline tests can
+    script it without a CLI."""
+    from h3_session_watchdog import query_session_state
+
+    return query_session_state(session, colab_auth=_COLAB_AUTH)
+
+
+def _run_passed_models_ready(run_id: str, last_stage) -> bool:
+    """True when the run provably passed MODELS_READY — from the last
+    worker stage this poll loop observed, or from the durable manifest
+    (v0.4.2 M042-2). The Drive bypass probe only runs then: before
+    the models are ready no finished MP4 can exist on Drive."""
+    if last_stage in _STAGES_IMPLYING_MODELS_READY \
+            or last_stage == "MODELS_READY":
+        return True
+    try:
+        from h3_run_manifest import TASK_STAGES, load_run_manifest
+
+        manifest = load_run_manifest(ROOT, run_id) or {}
+        stage = manifest.get("last_verified_stage") or manifest.get("task_state")
+        if stage in TASK_STAGES and TASK_STAGES.index(stage) >= TASK_STAGES.index("MODELS_READY"):
+            return True
+    except Exception:  # noqa: BLE001 - unreadable manifest means "not proven"
+        pass
+    return False
+
+
+def _probe_drive_direct_upload(run_id: str, variant: str, spec=None):
+    """Control-plane Drive probe for a worker direct-upload (v0.4.2
+    M042-2). Read-only Drive API check whether
+    Muse-H3-Video-Outputs/<run_id>/<variant>.mp4 already landed (not
+    trashed); on finding it, download to a temp file, run the full
+    validate_final_video() (frames / resolution / FPS — the authority,
+    with the spec's shape when one is given), and atomically land it
+    at OUTPUT_ROOT/<run_id>/<variant>.mp4. Returns {"video": info,
+    "drive_file_id": ..., "drive_output_folder_id": ...} on a pass,
+    None when nothing usable is there. Never raises, never allocates
+    a GPU, never leaves a partial file at the destination."""
+    from drive_depot import drive_service, list_named
+    from h3_video_qa import validate_final_video
+
+    try:
+        svc = _call_with_transient_retry(drive_service)
+        roots = _call_with_transient_retry(
+            lambda: list_named(svc, "root", "Muse-H3-Video-Outputs"))
+        root_folders = [
+            r for r in (roots or [])
+            if not r.get("trashed")
+            and r.get("mimeType") == "application/vnd.google-apps.folder"
+        ]
+        if not root_folders:
+            return None
+        run_folders = _call_with_transient_retry(
+            lambda: list_named(svc, root_folders[0]["id"], run_id))
+        run_folders = [
+            r for r in (run_folders or [])
+            if not r.get("trashed")
+            and r.get("mimeType") == "application/vnd.google-apps.folder"
+        ]
+        if not run_folders:
+            return None
+        folder_id = run_folders[0]["id"]
+        files = _call_with_transient_retry(
+            lambda: list_named(svc, folder_id, f"{variant}.mp4"))
+        valid_files = [f for f in (files or []) if not f.get("trashed")]
+        if not valid_files:
+            return None
+        file_id = valid_files[0].get("id")
+        if not file_id:
+            return None
+        dest_dir = OUTPUT_ROOT / run_id
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / f"{variant}.mp4"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".degraded_{variant}_",
+                                        suffix=".mp4", dir=str(dest_dir))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            _call_with_transient_retry(
+                lambda: _download_drive_file(file_id, tmp_path, drive=svc))
+            info = validate_final_video(
+                tmp_path,
+                expected_frames=spec.total_frames if spec is not None else 274,
+                expected_fps=spec.fps if spec is not None else 24,
+                expected_width=spec.output_width if spec is not None else 1080,
+                expected_height=spec.output_height if spec is not None else 1920)
+            os.replace(tmp_path, dest_path)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+        return {"video": info, "drive_file_id": file_id,
+                "drive_output_folder_id": folder_id}
+    except Exception as e:  # noqa: BLE001 - a failed probe is "not found"
+        record({"event": "degraded_poll_drive_probe_failed",
+                "run_id": run_id, "variant": variant,
+                "error": str(e)[:300]})
+        return None
+
+
+def _degraded_poll_escape(session: str, run_id: str, variant: str,
+                          spec, last_stage) -> None:
+    """The two control-plane fast escapes for a degraded worker poll
+    (v0.4.2 M042-2). Neither depends on `colab exec`.
+
+    1. Session liveness: a confirmed STOPPED session raises at once —
+       polling a stopped session until the budget wall time is the
+       53-minute idle spin this removes.
+    2. Drive direct-upload bypass: when the run passed MODELS_READY,
+       a finished MP4 already on Drive is pulled back 0-CU and raised
+       as DegradedPollRecovered, so the caller finishes from the local
+       validated file instead of the dead exec channel.
+
+    Returns None to keep polling (session alive/unknown and no Drive
+    file yet)."""
+    from h3_session_watchdog import SessionState
+
+    try:
+        live = _call_with_transient_retry(
+            lambda: _poll_session_liveness(session),
+            max_attempts=3, delays=(2, 5, 10))
+    except Exception:  # noqa: BLE001 - an unconfirmable session is UNKNOWN
+        live = SessionState.UNKNOWN
+    if live is SessionState.STOPPED:
+        raise RuntimeError(
+            f"Worker poll degraded and session {session} is STOPPED for "
+            f"run {run_id}; refusing to keep polling a stopped session")
+    if not _run_passed_models_ready(run_id, last_stage):
+        return None
+    found = _probe_drive_direct_upload(run_id, variant, spec)
+    if found is None:
+        return None
+    record({"event": "recovered_during_degraded_poll",
+            "run_id": run_id, "variant": variant,
+            "drive_file_id": found.get("drive_file_id"),
+            "sha256": (found.get("video") or {}).get("sha256")})
+    try:
+        from h3_run_manifest import record_audit_event
+
+        record_audit_event(ROOT, run_id, "RECOVERED_DURING_DEGRADED_POLL",
+                           {"variant": variant,
+                            "drive_file_id": found.get("drive_file_id"),
+                            "sha256": (found.get("video") or {}).get("sha256")})
+    except Exception:  # noqa: BLE001 - the record event above stands
+        pass
+    raise DegradedPollRecovered(run_id, variant, found)
+
+
+def _mark_local_video_validated(run_id: str, info: dict) -> bool:
+    """Advance the manifest to VIDEO_VALIDATED / ARTIFACT_DURABLE for
+    a locally validated MP4 (v0.4.2 M042-2 recovery tail). A task_state
+    move is only requested when it is forward — a manifest already at
+    or past the target keeps its state and only gains the artifacts,
+    so this never produces a refused-backward-move ANOMALY. Always
+    returns True."""
+    from h3_run_manifest import TASK_STAGES, load_run_manifest
+
+    try:
+        current = (load_run_manifest(ROOT, run_id) or {}).get("task_state") or ""
+        idx = TASK_STAGES.index(current) if current in TASK_STAGES else -1
+    except Exception:  # noqa: BLE001 - unreadable manifest: write forward
+        idx = -1
+    artifacts = {"local_sha256": info.get("sha256"),
+                 "local_frames": info.get("frame_count"),
+                 "delivery_state": "COMPLETE_LOCAL"}
+    if idx < TASK_STAGES.index("VIDEO_VALIDATED"):
+        _manifest_update_delivery_state(
+            run_id, task_state="VIDEO_VALIDATED",
+            last_verified_stage="VIDEO_VALIDATED",
+            artifacts=dict(artifacts))
+    else:
+        _manifest_update_delivery_state(run_id, artifacts=dict(artifacts))
+    if idx < TASK_STAGES.index("ARTIFACT_DURABLE"):
+        _manifest_update(run_id, task_state="ARTIFACT_DURABLE")
+    return True
 
 
 def _archive_local_mp4(variant: str, run_id: str, spec=None) -> dict:
@@ -3074,18 +3403,38 @@ def recover_from_drive_archive(
     # the bytes, not just the Drive id.
     restored_trusted = _record_trusted_output(run_id, dest_path, info)
 
-    _manifest_update_delivery_state(
-        run_id,
-        task_state="VIDEO_VALIDATED",
-        last_verified_stage="VIDEO_VALIDATED",
-        session_state="STOPPED",
-        artifacts={
-            "local_sha256": info.get("sha256"),
-            "local_frames": info.get("frame_count"),
-            "delivery_state": "COMPLETE_LOCAL",
-        },
-    )
-    _manifest_update(run_id, task_state="ARTIFACT_DURABLE", session_state="STOPPED")
+    # v0.4.2 M042-1 de-noise: a run already at GPU_STOP_CONFIRMED (or
+    # later) must NOT be moved back to VIDEO_VALIDATED / ARTIFACT_DURABLE
+    # — the manifest refuses backward moves as ANOMALY, and the DUAL /
+    # Hua Di Wei Long recoveries logged exactly that noise on the benign
+    # path. Only the artifacts and the confirmed stop are written; the
+    # forward DRIVE_VERIFIED / TASK_COMPLETED moves below still apply.
+    from h3_run_manifest import TASK_STAGES, load_run_manifest
+
+    try:
+        _current_state = (load_run_manifest(ROOT, run_id) or {}).get("task_state") or ""
+        _current_idx = TASK_STAGES.index(_current_state) if _current_state in TASK_STAGES else -1
+    except Exception:  # noqa: BLE001 - unreadable manifest: take the old path
+        _current_idx = -1
+    _already_stopped = _current_idx >= TASK_STAGES.index("GPU_STOP_CONFIRMED")
+    _validated_artifacts = {
+        "local_sha256": info.get("sha256"),
+        "local_frames": info.get("frame_count"),
+        "delivery_state": "COMPLETE_LOCAL",
+    }
+    if _already_stopped:
+        _manifest_update_delivery_state(
+            run_id, session_state="STOPPED",
+            artifacts=dict(_validated_artifacts))
+    else:
+        _manifest_update_delivery_state(
+            run_id,
+            task_state="VIDEO_VALIDATED",
+            last_verified_stage="VIDEO_VALIDATED",
+            session_state="STOPPED",
+            artifacts=dict(_validated_artifacts),
+        )
+        _manifest_update(run_id, task_state="ARTIFACT_DURABLE", session_state="STOPPED")
     _manifest_update(
         run_id,
         task_state="DRIVE_VERIFIED",
@@ -3866,13 +4215,34 @@ def _resume_run_inner(args) -> dict:
         return {"resumed": False, "run_id": run_id,
                 "reason": "remaining budget cannot cover a minimal resumed run + cleanup reserve",
                 "view": view}
-    worker_state = wait_for_worker(
-        session_id, run_id, variant,
-        deadline_monotonic=time.monotonic() + budget_sec,
-        poll_interval_sec=getattr(args, "poll_interval_sec", 60),
-        on_state=_make_worker_state_handler(
-            run_id, session_id, RUNS / run_id,
-            {"count": 0, "last_token_id": None}))
+    # v0.4.2 M042-2: the poll loop's Drive probe validates against the
+    # run's own shape when it is recoverable from the manifest.
+    spec = _spec_from_manifest(manifest)
+    try:
+        worker_state = wait_for_worker(
+            session_id, run_id, variant,
+            deadline_monotonic=time.monotonic() + budget_sec,
+            poll_interval_sec=getattr(args, "poll_interval_sec", 60),
+            on_state=_make_worker_state_handler(
+                run_id, session_id, RUNS / run_id,
+                {"count": 0, "last_token_id": None}),
+            spec=spec)
+    except DegradedPollRecovered as rec:
+        # v0.4.2 M042-2: the poll channel died but the finished MP4 was
+        # already pulled back 0-CU from the worker's Drive upload and
+        # validated locally. The run still needs a confirmed session
+        # stop before TASK_COMPLETED, so the manifest advances only to
+        # the durable local video here; the next resume (or the
+        # deliver loop's stopped-session path) completes it from the
+        # local file — never a re-inference, never a new GPU.
+        _mark_local_video_validated(run_id, rec.video)
+        return {"resumed": True, "run_id": run_id, "variant": variant,
+                "outcome": "recovered_from_drive_archive_during_degraded_poll",
+                "video": rec.video, "drive_file_id": rec.drive_file_id,
+                "detail": "local MP4 recovered 0-CU from the worker Drive "
+                          "upload during a degraded poll; the run still "
+                          "needs a confirmed session stop before "
+                          "TASK_COMPLETED"}
     return _resume_finish(args, manifest, worker_state)
 
 
@@ -4179,7 +4549,7 @@ def _run_bootstrap(args, session: str, run_dir: Path, budget_sec: int,
             "session_budget_cu": round(budget_sec * float(live_rate) / 3600.0, 3),
             "comfyui_cache": _comfyui_cache_task(),
             "drive_source": drive_source,
-            "keep_warm_ttl_sec": _validate_keep_warm_ttl(getattr(args, "keep_warm_ttl", 0))}
+            "keep_warm_ttl_sec": _effective_task_keep_warm_ttl(args)}
     if drive_source == "download":
         # The worker downloads from Drive with the delivered
         # short-lived token; drive_cache_dir is kept as the
@@ -4339,7 +4709,7 @@ def _run_bootstrap_bundled(args, session: str, run_dir: Path, budget_sec: int,
             "comfyui_cache": _comfyui_cache_task(),
             "drive_source": "download",
             "drive_download": drive_download,
-            "keep_warm_ttl_sec": _validate_keep_warm_ttl(getattr(args, "keep_warm_ttl", 0))}
+            "keep_warm_ttl_sec": _effective_task_keep_warm_ttl(args)}
     if drive_upload is not None:
         task["drive_upload"] = drive_upload
     task_path = RUNS / f"task_{session}.json"
@@ -4739,6 +5109,32 @@ def log_keep_warm_ttl_decision(decision: dict) -> None:
             "effective_sec": decision["effective"]})
 
 
+def _batch_keep_warm_ttl_for_spec(args, idx: int, count: int) -> int:
+    """Remote keep_warm_ttl_sec for one batch spec's task.json
+    (v0.4.2 M042-4.1). In a multi-spec batch the first N-1 subtasks
+    keep the resident ComfyUI + VRAM weights alive for at least 300 s
+    (max(user TTL, 300)) so the next spec skips the ~80 s reload of
+    the 40 GB models; the last subtask strictly keeps the user-set
+    value (default 0, immediate stop). A single-spec batch is the
+    last spec, so it always keeps the user value."""
+    user = _validate_keep_warm_ttl(getattr(args, "keep_warm_ttl", 0))
+    if count > 1 and idx < count - 1:
+        return max(user, 300)
+    return user
+
+
+def _effective_task_keep_warm_ttl(args) -> int:
+    """The keep_warm_ttl_sec a bootstrap / warm stage-2 dispatch
+    writes into task.json (v0.4.2 M042-4.1). _run_variant_inner sets
+    args._batch_keep_warm_ttl_sec per spec before dispatching it; when
+    absent (single-spec runs, resume paths) the user-set value
+    applies unchanged."""
+    override = getattr(args, "_batch_keep_warm_ttl_sec", None)
+    if isinstance(override, int) and not isinstance(override, bool):
+        return override
+    return _validate_keep_warm_ttl(getattr(args, "keep_warm_ttl", 0))
+
+
 def _validate_keep_warm_ttl(value) -> int:
     """Validate --keep-warm-ttl: 0 (pool disabled) or 60..3600 seconds.
 
@@ -4986,6 +5382,49 @@ def _load_queue_state(task_id: str) -> dict | None:
     return data
 
 
+def _queue_reentry_params(args) -> dict:
+    """Idempotent re-entry parameters for a --deliver queue (v0.4.2
+    M042-5). Persisted inside the queue state so the guardian script
+    (scripts/ensure_queue_alive.sh) can resume the same queue after a
+    VM restart with the same public scheduling parameters — paths and
+    numbers only, NEVER any token or secret. Two deliberate omissions:
+
+    - ``--authorize-new-task`` is never persisted: on re-entry the
+      task ledger already exists, so authorisation is unnecessary and
+      omitting the flag keeps re-entry safe-idempotent under that
+      ledger instead of re-granting a budget.
+    - ``--run-id`` is never persisted: the deliver loop derives a
+      fresh run id per attempt; reusing the first attempt's id would
+      collide with its manifest.
+
+    A missing/None value is omitted, so an old state file without
+    this block simply has no re-entry parameters."""
+    params: dict = {}
+    task_id = getattr(args, "production_task_id", "") or ""
+    if task_id:
+        params["production_task_id"] = str(task_id)
+    spec_paths = _task_spec_paths(args)
+    if spec_paths:
+        params["task_spec"] = [str(p) for p in spec_paths]
+    batch_spec = getattr(args, "batch_spec", None)
+    if batch_spec:
+        params["batch_spec"] = str(batch_spec)
+    for name in ("max_task_attempts", "queue_timeout_hours",
+                 "queue_deadline_utc", "wave_cooldown_sec",
+                 "allocation_rounds", "bootstrap_mode", "keep_warm_ttl",
+                 "warm_claim_policy", "task_deadline_utc",
+                 "project_budget_cu", "per_session_budget_cu"):
+        value = getattr(args, name, None)
+        if value is None:
+            continue
+        params[name] = value
+    if getattr(args, "restore_local", False):
+        params["restore_local"] = True
+    if getattr(args, "no_restore_local", False):
+        params["no_restore_local"] = True
+    return params
+
+
 def _save_queue_state(task_id: str, state: dict) -> None:
     """Atomically persist the queue state (tmp file + os.replace,
     0600 — the same durability pattern as the run manifests)."""
@@ -5056,6 +5495,35 @@ def _record_queue_deadlines_in_ledger(task_id: str,
     except Exception as e:  # noqa: BLE001 - ledger annotation is not a gate
         record({"event": "queue_ledger_annotate_failed",
                 "production_task_id": task_id, "error": str(e)[:200]})
+
+
+def _annotate_spec_ledger_delta(ledger_path, run_id: str, delta_cu) -> bool:
+    """Best-effort per-spec session-increment observation (v0.4.2
+    M042-4.3): record the CU this spec observed being spent on the
+    shared session (live-balance delta across the spec) on its own
+    ledger, next to the hard-stop fields — without touching
+    hard_stop_balance_cu or any safety semantic. Returns True when
+    the annotation landed; never raises."""
+    try:
+        from h3_budget import _atomic_write_json
+
+        path = Path(ledger_path)
+        if not path.is_file():
+            return False
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(ledger, dict):
+            return False
+        ledger["spec_observed_delta_cu"] = round(float(delta_cu), 4)
+        ledger["spec_observed_run_id"] = run_id
+        ledger["updated_at_utc"] = datetime.datetime.now(
+            datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _atomic_write_json(path, {k: v for k, v in ledger.items()
+                                  if not k.startswith("_")})
+        return True
+    except Exception as e:  # noqa: BLE001 - observation, not a gate
+        record({"event": "spec_ledger_delta_annotate_failed",
+                "run_id": run_id, "error": str(e)[:200]})
+        return False
 
 
 def _read_task_ledger(task_id: str) -> dict | None:
@@ -5653,6 +6121,66 @@ def _batch_progress_fingerprint(batch_id, started_this_call, wave):
     return (started_this_call, wave, statuses)
 
 
+def _run_has_execution_evidence(manifest: dict) -> bool:
+    """True when a non-terminal Run manifest proves the run really
+    executed (v0.4.2 M042-1): it names a session, or its
+    last_verified_stage reached GPU_ALLOCATED or later. A bare
+    TASK_AUTHORIZED manifest with no session id is only an
+    authorisation, not an execution — it must never trigger a resume
+    or count as an attempt."""
+    from h3_run_manifest import TASK_STAGES
+
+    if manifest.get("session_id"):
+        return True
+    stage = manifest.get("last_verified_stage")
+    return stage in TASK_STAGES \
+        and TASK_STAGES.index(stage) >= TASK_STAGES.index("GPU_ALLOCATED")
+
+
+def _close_zero_gpu_authorized_orphans(specs: list, detail: str = "") -> list[str]:
+    """Close 0-GPU TASK_AUTHORIZED orphan Manifests as FAILED
+    (v0.4.2 M042-1). A wave that fails before a real GPU (0-GPU
+    capacity, auth, transport) leaves the batch prologue's pre-built
+    TASK_AUTHORIZED manifests behind — no session_id, never reached
+    GPU_ALLOCATED. They must not remain as non-terminal orphans
+    blocking a later _resume_one or audit: they close here with the
+    0-GPU note. _attempts_used still counts 0 for them, since
+    last_verified_stage never reached GPU_ALLOCATED. Returns the
+    closed run ids. Never raises."""
+    from h3_run_manifest import TASK_STAGES
+
+    closed: list[str] = []
+    try:
+        for spec in specs:
+            for m in _task_runs(ROOT, spec.task_id):
+                if m.get("task_state") != "TASK_AUTHORIZED":
+                    continue
+                if m.get("session_id"):
+                    continue
+                stage = m.get("last_verified_stage")
+                if stage in TASK_STAGES and TASK_STAGES.index(stage) >= TASK_STAGES.index("GPU_ALLOCATED"):
+                    continue
+                run_id = m.get("run_id")
+                if not run_id:
+                    continue
+                note = "0-GPU allocation failed before session creation"
+                if detail:
+                    note += f": {detail}"
+                _manifest_update(run_id, task_state="FAILED",
+                                 session_state="UNKNOWN",
+                                 last_error=note[:500])
+                closed.append(run_id)
+    except Exception as e:  # noqa: BLE001 - orphan cleanup is best-effort
+        record({"event": "zero_gpu_orphan_close_failed",
+                "error": str(e)[:200]})
+        return closed
+    if closed:
+        record({"event": "zero_gpu_authorized_orphans_closed",
+                "run_ids": closed,
+                "detail": detail[:200]})
+    return closed
+
+
 def _deliver_batch(args, specs: list[TaskSpec], max_attempts: int,
                    queue_deadline: str | None, queue_timeout,
                    wave_cooldown: int) -> dict:
@@ -5669,7 +6197,7 @@ def _deliver_batch(args, specs: list[TaskSpec], max_attempts: int,
     another's budget or attempts. A VM restart re-entering the same
     command resumes from the durable batch state (completed / skipped
     specs are never re-run)."""
-    from h3_run_manifest import load_run_manifest
+    from h3_run_manifest import TERMINAL_STATES, load_run_manifest
 
     batch_id = getattr(args, "production_task_id", "") or ""
     steps: list[dict] = []
@@ -5723,6 +6251,7 @@ def _deliver_batch(args, specs: list[TaskSpec], max_attempts: int,
                 "invocation_attempts": started_this_call,
                 "invocation_attempts_this_call": started_this_call,
                 "status": status,
+                "reentry": _queue_reentry_params(args),
                 "updated_at_utc": datetime.datetime.now(
                     datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             })
@@ -5806,6 +6335,38 @@ def _deliver_batch(args, specs: list[TaskSpec], max_attempts: int,
             except Exception:  # noqa: BLE001 - resume aid, never a gate
                 pass
             break
+    # v0.4.2 M042-1: self-heal non-terminal runs with real execution
+    # evidence BEFORE queueing a new GPU. The Hua Di Wei Long Full case:
+    # the worker had already direct-uploaded to Drive and the session
+    # had stopped, but the batch still queued a fresh GPU — _resume_one
+    # recovers that run 0-CU from the Drive archive instead (session
+    # STOPPED + Drive file -> recover_from_drive_archive -> TASK_COMPLETED).
+    # Runs without execution evidence (bare TASK_AUTHORIZED orphans)
+    # are not resumed here; they are closed by the wave-failure path.
+    for spec in specs:
+        entry = statuses.get(spec.task_id) or {}
+        if entry.get("status") not in _BATCH_PENDING_STATUSES:
+            continue
+        for manifest in _task_runs(ROOT, spec.task_id):
+            if manifest.get("task_state") in TERMINAL_STATES:
+                continue
+            if not _run_has_execution_evidence(manifest):
+                continue
+            run_id = manifest.get("run_id")
+            if not run_id:
+                continue
+            _result, _error = _resume_one(spec.task_id, run_id)
+            after = (load_run_manifest(ROOT, run_id) or {}).get("task_state")
+            steps.append({"step": "batch_self_heal_resume",
+                          "task_id": spec.task_id, "run_id": run_id,
+                          "detail": f"state {after}"})
+            if after == "TASK_COMPLETED":
+                entry["status"] = "completed"
+                try:
+                    _save_batch_state(batch_id, state)
+                except Exception:  # noqa: BLE001 - resume aid, never a gate
+                    pass
+                break
     # A crashed attempt may have left archived specs at
     # DRIVE_VERIFIED; promote them now that no session is running.
     _promote_batch_completed(batch_id, specs)
@@ -5961,10 +6522,21 @@ def _deliver_batch(args, specs: list[TaskSpec], max_attempts: int,
             result = _run_variant_inner(attempt_args)
         except Exception as e:  # noqa: BLE001 - deterministic vs transient split
             _promote_batch_completed(batch_id, specs)
+            # v0.4.2 M042-1: a failed wave leaves the prologue's
+            # pre-built TASK_AUTHORIZED manifests as non-terminal
+            # orphans when no GPU was ever obtained — close them now
+            # (0 GPU, attempts still count 0) instead of letting them
+            # block a later _resume_one or audit.
+            _close_zero_gpu_authorized_orphans(
+                pending, detail=f"{type(e).__name__}: {e}"[:200])
             if _is_deterministic_error(e):
                 return _batch_verdict(False, "deterministic_error",
                                       f"deterministic failure, refusing to retry: {e}")
-            last_wave_failure = classify_allocation_error(str(e))
+            # v0.4.2 M042-4.3: unwrap the allocation-loop wrapper
+            # ("GPU allocation failed (...): ...; exhausted N round(s)")
+            # to the real error class — the metrics must not read
+            # UNKNOWN_FATAL for a plain capacity failure.
+            last_wave_failure = classify_wrapped_allocation_error(str(e))
             steps.append({"step": "batch_attempt_failed_transient",
                           "run_id": run_ids[spec.task_id],
                           "detail": f"{type(e).__name__}: {str(e)[:300]}"})
@@ -6124,6 +6696,7 @@ def deliver_task(args) -> dict:
                 "invocation_attempts": invocations_total,
                 "invocation_attempts_this_call": started_this_call,
                 "status": status,
+                "reentry": _queue_reentry_params(args),
                 "updated_at_utc": datetime.datetime.now(
                     datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             })
@@ -6433,7 +7006,9 @@ def deliver_task(args) -> dict:
                                        f"deterministic failure, refusing to retry: {e}")
             # v0.4.0 M040-1: classify the wave-ending failure for the
             # queue metrics (REQ-13) — the wave boundary records it.
-            last_wave_failure = classify_allocation_error(str(e))
+            # v0.4.2 M042-4.3: unwrap the allocation-loop wrapper so a
+            # capacity failure is not mis-recorded as UNKNOWN_FATAL.
+            last_wave_failure = classify_wrapped_allocation_error(str(e))
             steps.append({"step": "attempt_failed_transient", "run_id": run_id,
                           "detail": f"{type(e).__name__}: {str(e)[:300]}"})
             continue
@@ -6766,7 +7341,7 @@ def _dispatch_warm_stage2(
                 "error": str(e)[:300]})
 
     elapsed = time.monotonic() - start
-    keep_warm_ttl = _validate_keep_warm_ttl(getattr(args, "keep_warm_ttl", 0))
+    keep_warm_ttl = _effective_task_keep_warm_ttl(args)
     task = {
         "variant": variant,
         "run_id": run_id,
@@ -7177,11 +7752,20 @@ def _run_variant_inner(args) -> dict:
     # runs leave this empty and use production_result as before).
     batch_results: list[dict] = []
     batch_deterministic_error: Exception | None = None
+    # v0.4.2 M042-1: per-run exception context for the batch loop's
+    # inner except — the outer finally must not rely only on
+    # sys.exc_info(), which the handled inner exception clears.
+    last_spec_exc: dict[str, BaseException] = {}
     warm_pooled = False
     warm_expires_at_utc = None
     session_started_at_utc = None
     session_budget_deadline_utc = None
     live_rate_observed = None
+    # v0.4.2 M042-3: True while the session deadline still rests on
+    # the conservative rate-ceiling fallback (billing table not yet
+    # ticked) — the first real positive rate refreshes it.
+    live_rate_lagging = False
+    deadline_ctx: dict | None = None
     session_spent_prior_cu = 0.0
     session_spent_start = float(ledger.get("max_observed_spent_cu", 0.0))
     try:
@@ -7193,6 +7777,11 @@ def _run_variant_inner(args) -> dict:
             session_started_at_utc = warm_claim["started_at_utc"]
             session_budget_deadline_utc = warm_claim["deadline_utc"]
             live_rate_observed = warm_claim["rate_cu_h"]
+            # v0.4.2 M042-3: a warm claim without a real positive rate
+            # is lagging the same way a fresh allocation is.
+            live_rate_lagging = not (
+                live_rate_observed is not None
+                and float(live_rate_observed) > 0)
             session_spent_prior_cu = float(warm_claim.get("session_spent_cu") or 0.0)
             budget_sec = int(warm_claim["budget_sec"])
             gpu_info = {"gpu": chosen_key, "warm_reused": True}
@@ -7627,7 +8216,12 @@ def _run_variant_inner(args) -> dict:
                     # watchdog enforces the real burn from then on
                     # (should_stop re-reads the live rate every poll),
                     # so the ceiling only bounds the initial wall.
+                    # v0.4.2 M042-3: that ceiling also sets the initial
+                    # watchdog deadline too early (~2h05m) — the first
+                    # real positive rate refreshes it (see
+                    # _maybe_refresh_session_deadline).
                     effective_rate = float(choice["max_rate_cu_h"])
+                    live_rate_lagging = True
                     record({"event": "live_rate_lagging",
                             "session": session, "gpu": chosen_key,
                             "run_id": args.run_id,
@@ -7637,9 +8231,17 @@ def _run_variant_inner(args) -> dict:
                                       "budgeting at the GPU rate ceiling until a real rate is read"})
                 else:
                     effective_rate = float(live["rate"])
+                    live_rate_lagging = False
                 live_rate_observed = effective_rate
                 # Reconcile ledger with the live balance after allocation.
-                ledger = reconcile_budget(ledger, live["cu_balance"], LEDGER_PATH)
+                # v0.4.2 M042-4.3: in batch mode `ledger` is spec 0's own
+                # ledger — reconcile it against spec 0's ledger path,
+                # never the batch id's global LEDGER_PATH (which used to
+                # create a fake batch ledger file mis-writing
+                # production_task_id as spec 0).
+                _ledger_path = spec_ctx[spec.task_id]["ledger_path"] \
+                    if batch_mode else LEDGER_PATH
+                ledger = reconcile_budget(ledger, live["cu_balance"], _ledger_path)
                 # Unbilled-session estimate: the posted balance lags the real
                 # burn, so gate on the effective balance too (item 7). At this
                 # point only ~1-2 min have elapsed, so the estimate is small;
@@ -7674,6 +8276,13 @@ def _run_variant_inner(args) -> dict:
                 record({"event": "watchdog_deadline_updated", "session": session,
                         "budget_sec": budget_sec, "rate_cu_h": effective_rate,
                         "deadline_utc": session_budget_deadline_utc})
+                # v0.4.2 M042-4.1: spec 0's remote task.json keeps the
+                # resident ComfyUI + VRAM weights when more specs
+                # follow on this session (max(user TTL, 300)); the last
+                # spec strictly keeps the user value.
+                if batch_mode:
+                    args._batch_keep_warm_ttl_sec = _batch_keep_warm_ttl_for_spec(
+                        args, 0, len(specs))
                 # TASK-006 P1-B: the bootstrap sequence lives in
                 # _run_bootstrap (durable per-step state, resumable).
                 boot = _run_bootstrap(args, session, run_dir, budget_sec,
@@ -7682,8 +8291,27 @@ def _run_variant_inner(args) -> dict:
                 # Warm reuse: no probe, no bootstrap — the health probe
                 # already proved the resident ComfyUI, and the models are
                 # in the NVMe store. Dispatch the light Stage-2 bundle.
+                if batch_mode:
+                    args._batch_keep_warm_ttl_sec = _batch_keep_warm_ttl_for_spec(
+                        args, 0, len(specs))
                 boot = _dispatch_warm_stage2(args, session, spec, run_dir, budget_sec,
                                              live_rate_observed, start)
+            # v0.4.2 M042-3: the deadline-refresh context, shared with
+            # _execute_spec_on_session (single-spec tail) and the batch
+            # _idx >= 1 recalc — the first real positive rate refreshes
+            # the lagging initial deadline.
+            deadline_ctx = {
+                "session": session,
+                "args": args,
+                "ledger": ledger,
+                "ledger_path": (spec_ctx[spec.task_id]["ledger_path"]
+                                if batch_mode else LEDGER_PATH),
+                "session_started_at_utc": session_started_at_utc,
+                "current_deadline_utc": session_budget_deadline_utc,
+                "lagging": bool(live_rate_lagging),
+                "refreshed": False,
+            }
+            args._deadline_refresh_ctx = deadline_ctx
             if batch_mode:
                 # v0.4.0 M040-2: same-session multi-spec execution.
                 # Spec 0 already cold-started (or warm-claimed) this
@@ -7706,6 +8334,10 @@ def _run_variant_inner(args) -> dict:
                     _ledger_path_i = _ctx_i["ledger_path"]
                     _run_dir_i = RUNS / _run_id_i
                     _run_dir_i.mkdir(parents=True, exist_ok=True)
+                    # v0.4.2 M042-4.3: live balance before this spec, for
+                    # the per-spec session-increment observation
+                    # (spec_observed_delta_cu) on completion.
+                    _balance_before_i = None
                     # The outer finally's terminal manifest update
                     # and the warm-pool arm tail read args.run_id /
                     # variant: advance them to the spec now executing.
@@ -7726,6 +8358,7 @@ def _run_variant_inner(args) -> dict:
                         _deadline_base = start
                         _rate_i = float(live_rate_observed or 0.0) or float(
                             getattr(args, "max_rate_cu_h", 14.0))
+                        _balance_before_i = pre.get("cu_balance")
                     else:
                         # Remaining physical lifetime decides whether
                         # this spec fits on THIS session at all.
@@ -7764,6 +8397,21 @@ def _run_variant_inner(args) -> dict:
                         _rate_i = float(_live_i.get("rate") or 0.0) or float(
                             live_rate_observed or 0.0) or float(
                             getattr(args, "max_rate_cu_h", 14.0))
+                        _balance_before_i = _live_i.get("cu_balance")
+                        # v0.4.2 M042-3: entering subtask _idx >= 1 with
+                        # the first real positive rate refreshes the
+                        # lagging initial session deadline (watchdog +
+                        # lease + ledger, synchronously).
+                        if deadline_ctx is not None \
+                                and _live_i.get("rate") is not None \
+                                and float(_live_i.get("rate") or 0.0) > 0:
+                            _new_dl = _maybe_refresh_session_deadline(
+                                deadline_ctx,
+                                live_rate=float(_live_i["rate"]),
+                                live_balance_cu=_live_i.get("cu_balance"),
+                                session_spent_cu=_session_spent_cu)
+                            if _new_dl:
+                                session_budget_deadline_utc = _new_dl
                         _need_cu = (WARM_MIN_ATTEMPT_WALL_SEC / 3600.0 * _rate_i
                                     + CLEANUP_RESERVE_CU)
                         _remain_project = remaining_project_cu(_ledger_i)
@@ -7852,6 +8500,12 @@ def _run_variant_inner(args) -> dict:
                             record({"event": "batch_spec_failed",
                                     "batch_id": args.production_task_id, **_r})
                             continue
+                        # v0.4.2 M042-4.1: an intermediate spec keeps
+                        # the resident ComfyUI + VRAM weights (its
+                        # task.json carries max(user TTL, 300)); the
+                        # last spec strictly keeps the user value.
+                        _spec_args_i._batch_keep_warm_ttl_sec = _batch_keep_warm_ttl_for_spec(
+                            args, _idx, len(specs))
                         _boot_i = _dispatch_warm_stage2(_spec_args_i, session, _spec_i,
                                                         _run_dir_i, _budget_i, _rate_i, start)
                         # The helper's deadline is start + budget: for
@@ -7859,11 +8513,18 @@ def _run_variant_inner(args) -> dict:
                         # time, so the base is now, not the attempt
                         # start.
                         _deadline_base = time.monotonic()
+                    # v0.4.2 M042-3: hand the deadline-refresh context
+                    # to the spec's execution (its tail reads the first
+                    # real positive rate); v0.4.2 M042-1: the except
+                    # below records the failure in last_spec_exc so the
+                    # outer finally can name the real error.
+                    _spec_args_i._deadline_refresh_ctx = deadline_ctx
                     try:
                         _result_i = _execute_spec_on_session(
                             _spec_args_i, _spec_i, session, _run_dir_i, _boot_i, _budget_i,
                             _deadline_base, _ledger_i, _ledger_path_i, gpu_info, attempts)
                     except Exception as _e:  # noqa: BLE001 - per-spec failure, not batch death
+                        last_spec_exc[_run_id_i] = _e
                         _r = {"task_id": _spec_i.task_id,
                               "output_prefix": _spec_i.output_prefix,
                               "run_id": _run_id_i,
@@ -7911,10 +8572,62 @@ def _run_variant_inner(args) -> dict:
                           "run_id": _run_id_i,
                           "status": "completed",
                           "delivery": _delivery_i}
+                    # v0.4.2 M042-4.3: per-spec session-increment
+                    # observation — the CU this spec spent on the shared
+                    # session, from the live-balance delta across it.
+                    # (The hard_stop_balance_cu safety semantics are
+                    # untouched; this is an observation field only.)
+                    _balance_after_i = _result_i.get("live_balance_cu")
+                    if _balance_before_i is not None \
+                            and _balance_after_i is not None:
+                        try:
+                            _delta_i = round(float(_balance_before_i)
+                                             - float(_balance_after_i), 4)
+                        except (TypeError, ValueError):
+                            _delta_i = None
+                        if _delta_i is not None:
+                            _r["spec_observed_delta_cu"] = _delta_i
+                            _r["spec_balance_before_cu"] = _balance_before_i
+                            _r["spec_balance_after_cu"] = _balance_after_i
+                            _annotate_spec_ledger_delta(
+                                _ledger_path_i, _run_id_i, _delta_i)
+                    # v0.4.2 M042-3: a refreshed deadline from the
+                    # spec's tail becomes this attempt's in-memory
+                    # session deadline.
+                    if _result_i.get("session_deadline_utc"):
+                        session_budget_deadline_utc = _result_i["session_deadline_utc"]
                     batch_results.append(_r)
                     _update_batch_state(args.production_task_id, _spec_i.task_id,
                                         "completed", _run_id_i)
                     production_result = _result_i
+                    # v0.4.2 M042-2: this spec recovered from a lost
+                    # poll via the Drive bypass — the colab exec
+                    # channel is dead, so no further spec can be
+                    # dispatched on this session. The inline archive
+                    # above already landed this spec; the rest rolls
+                    # to the next wave, and the outer finally stops
+                    # this session.
+                    if _result_i.get("recovered_during_degraded_poll"):
+                        for _rest in specs[_idx + 1:]:
+                            _r_rest = {
+                                "task_id": _rest.task_id,
+                                "output_prefix": _rest.output_prefix,
+                                "run_id": batch_run_ids[_rest.task_id],
+                                "status": "session_exhausted",
+                                "reason": "degraded poll recovery: colab exec "
+                                          "channel lost; session stops after "
+                                          "this archive, remaining specs roll "
+                                          "to the next wave"}
+                            batch_results.append(_r_rest)
+                            _update_batch_state(args.production_task_id,
+                                                _rest.task_id,
+                                                "session_exhausted",
+                                                batch_run_ids[_rest.task_id])
+                        record({"event": "batch_degraded_poll_session_exhausted",
+                                "batch_id": args.production_task_id,
+                                "recovered_task_id": _spec_i.task_id,
+                                "remaining": [s.task_id for s in specs[_idx + 1:]]})
+                        break
                     # Cumulative session spend estimate for the next
                     # spec's gate (unbilled estimate from the session
                     # start at the live rate).
@@ -7930,6 +8643,12 @@ def _run_variant_inner(args) -> dict:
                 production_result = _execute_spec_on_session(
                     args, spec, session, run_dir, boot, budget_sec, start,
                     ledger, LEDGER_PATH, gpu_info, attempts)
+            # v0.4.2 M042-3: a refreshed deadline from the spec's tail
+            # (first real positive rate) becomes this attempt's
+            # in-memory session deadline for the warm-arm tail below.
+            if production_result is not None \
+                    and production_result.get("session_deadline_utc"):
+                session_budget_deadline_utc = production_result["session_deadline_utc"]
         finally:
             # TASK-006 P0-A: the watchdog is deliberately NOT terminated
             # here. It is terminated only after a confirmed stop (outer
@@ -8080,15 +8799,66 @@ def _run_variant_inner(args) -> dict:
                 try:
                     from h3_run_manifest import TERMINAL_STATES as _TERMINAL_STATES
 
-                    _cur_state = (load_run_manifest(ROOT, args.run_id) or {}).get("task_state")
+                    _cur_manifest = load_run_manifest(ROOT, args.run_id) or {}
+                    _cur_state = _cur_manifest.get("task_state")
+                    _cur_stage = _cur_manifest.get("last_verified_stage")
                     _is_terminal = _cur_state in _TERMINAL_STATES
                 except Exception:  # noqa: BLE001 - the write below decides
                     _is_terminal = False
+                    _cur_state = None
+                    _cur_stage = None
+                # v0.4.2 M042-1: the propagating exception is NOT only
+                # sys.exc_info() — a per-spec failure caught by the
+                # batch loop's inner except clears the active exception
+                # (the loop `continue`s), so the outer finally used to
+                # see a clean _exc and silently record a normal stop.
+                # last_spec_exc carries that run's real error here.
+                _last_exc = _exc[1] if _exc[0] is not None \
+                    else last_spec_exc.get(args.run_id)
                 if not _is_terminal:
-                    if _exc[0] is not None:
-                        _manifest_update(args.run_id, task_state="FAILED",
-                                         session_state="STOPPED" if stop_ok else "UNKNOWN",
-                                         last_error=f"{_exc[0].__name__}: {_exc[1]}"[:500])
+                    if _last_exc is not None:
+                        from h3_run_manifest import TASK_STAGES as _TASK_STAGES
+
+                        _stage_idx = _TASK_STAGES.index(_cur_stage) \
+                            if _cur_stage in _TASK_STAGES else -1
+                        _err_text = (f"{type(_last_exc).__name__}: "
+                                     f"{_last_exc}")[:500]
+                        # v0.4.2 M042-1 (narrowed): only a poll timeout /
+                        # comm break after inference keeps the run
+                        # non-terminal GPU_STOP_CONFIRMED for the next
+                        # Drive self-heal. A content failure after
+                        # inference (interrupted download, undecodable
+                        # MP4) is FAILED at once — there is no healthy
+                        # output for a resume to recover.
+                        _poll_lost = isinstance(_last_exc, TimeoutError)
+                        if (stop_ok and _poll_lost and _stage_idx
+                                >= _TASK_STAGES.index("INFERENCE_COMPLETED")):
+                            # Inference finished; the poll / comm channel
+                            # broke after it. Keep the non-terminal
+                            # GPU_STOP_CONFIRMED so the next _resume_one
+                            # can Drive self-heal — but NEVER leave the
+                            # error blank as if the stop were normal:
+                            # the caught exception lands in
+                            # transient_error plus an audit event.
+                            _manifest_update(
+                                args.run_id, task_state="GPU_STOP_CONFIRMED",
+                                session_state="STOPPED",
+                                transient_error=_err_text)
+                            try:
+                                from h3_run_manifest import record_audit_event
+
+                                record_audit_event(
+                                    ROOT, args.run_id,
+                                    "BATCH_SPEC_FAILED_AFTER_INFERENCE",
+                                    {"error": _err_text,
+                                     "last_verified_stage": _cur_stage})
+                            except Exception:  # noqa: BLE001 - audit is evidence
+                                pass
+                        else:
+                            _manifest_update(
+                                args.run_id, task_state="FAILED",
+                                session_state="STOPPED" if stop_ok else "UNKNOWN",
+                                last_error=_err_text)
                     elif stop_ok and _cur_state == "DRIVE_VERIFIED":
                         # v0.4.0 M040-2: a batch spec already archived
                         # inline is at DRIVE_VERIFIED; writing
@@ -8204,8 +8974,54 @@ def _execute_spec_on_session(args, spec, session, run_dir, boot, budget_sec,
             deadline_monotonic=start + budget_sec,
             poll_interval_sec=getattr(args, "poll_interval_sec", 60),
             on_state=_make_worker_state_handler(
-                args.run_id, session, run_dir, renewal_state))
+                args.run_id, session, run_dir, renewal_state),
+            spec=spec)
         done_info = check_job_done_info(worker_state.get("output"), variant, spec)
+    except DegradedPollRecovered as rec:
+        # v0.4.2 M042-2: the poll channel died, but the finished MP4
+        # was already pulled back 0-CU from the worker's Drive
+        # direct-upload and fully validated. Finish from the local
+        # file: no h3_output_check.py, no colab download, no second
+        # GPU. The caller archives from the local MP4 (batch: inline;
+        # single-spec: after the verified stop) and, in batch mode,
+        # marks the remaining specs session_exhausted.
+        info = rec.video
+        if rec.drive_file_id:
+            _record_remote_upload(args.run_id, {"remote_upload": {
+                "drive_file_id": rec.drive_file_id,
+                "drive_output_folder_id": rec.drive_output_folder_id,
+                "sha256": info.get("sha256"),
+                "size": info.get("size")}})
+        _mark_local_video_validated(args.run_id, info)
+        try:
+            live = _inspect_live(args.run_id)
+            ledger = reconcile_budget(ledger, live["cu_balance"], ledger_path)
+            live_balance_cu = live.get("cu_balance")
+            live_rate_cu_h = live.get("rate")
+        except Exception:  # noqa: BLE001 - the live plane may be gone too
+            live_balance_cu = None
+            live_rate_cu_h = None
+        new_deadline = None
+        ctx = getattr(args, "_deadline_refresh_ctx", None)
+        if isinstance(ctx, dict) and live_rate_cu_h is not None \
+                and float(live_rate_cu_h or 0.0) > 0:
+            try:
+                new_deadline = _maybe_refresh_session_deadline(
+                    ctx, live_rate=float(live_rate_cu_h),
+                    live_balance_cu=live_balance_cu, session_spent_cu=0.0)
+            except Exception:  # noqa: BLE001 - refresh never fails the recovery
+                new_deadline = None
+        return {
+            "variant": variant, "run_id": args.run_id, "session": session,
+            "gpu": gpu_info, "attempts": attempts, "video": info,
+            "ledger": {k: v for k, v in ledger.items() if not k.startswith("_")},
+            "live_balance_cu": live_balance_cu,
+            "live_rate_cu_h": live_rate_cu_h,
+            "delivery": {"state": "LOCAL_MP4_VALIDATED", "variant": variant,
+                         "run_id": args.run_id, "local_video_validated": True},
+            "recovered_during_degraded_poll": True,
+            "session_deadline_utc": new_deadline,
+        }
     except Exception:
         # Pull the server log before the session stops: it holds
         # the /prompt rejection detail the worker output may lack.
@@ -8265,6 +9081,19 @@ def _execute_spec_on_session(args, spec, session, run_dir, boot, budget_sec,
             "state": "LOCAL_MP4_VALIDATED"})
     live = _inspect_live(args.run_id)
     ledger = reconcile_budget(ledger, live["cu_balance"], ledger_path)
+    # v0.4.2 M042-3: after the first subtask completes, the first real
+    # positive rate refreshes the lagging initial session deadline
+    # (watchdog + lease + ledger, synchronously).
+    new_deadline = None
+    ctx = getattr(args, "_deadline_refresh_ctx", None)
+    if isinstance(ctx, dict) and live.get("rate") is not None \
+            and float(live.get("rate") or 0.0) > 0:
+        try:
+            new_deadline = _maybe_refresh_session_deadline(
+                ctx, live_rate=float(live["rate"]),
+                live_balance_cu=live.get("cu_balance"), session_spent_cu=0.0)
+        except Exception:  # noqa: BLE001 - refresh never fails the run
+            new_deadline = None
     # No return here in the single-spec caller: the GPU must be
     # stopped (outer finally) BEFORE any Drive upload. The result
     # is stored and delivered after the stop is verified; see the
@@ -8276,6 +9105,7 @@ def _execute_spec_on_session(args, spec, session, run_dir, boot, budget_sec,
         "live_balance_cu": live["cu_balance"], "live_rate_cu_h": live["rate"],
         "delivery": {"state": "LOCAL_MP4_VALIDATED", "variant": variant, "run_id": args.run_id,
                      "local_video_validated": True},
+        "session_deadline_utc": new_deadline,
     }
 
 

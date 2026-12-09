@@ -154,6 +154,13 @@ class Authorization:
     queue_timeout_hours: float | int | None = None
     queue_deadline_utc: str | None = None
     wave_cooldown_sec: int | None = None
+    # v0.4.2 M042-4.2: explicitly authorised budget caps. None omits the
+    # flag (controller defaults 30.00 / 25.00 CU apply); a value maps
+    # explicitly. Batch semantics: per-spec independent ledger cap
+    # (project_budget_cu) + shared single-session cap
+    # (per_session_budget_cu).
+    project_budget_cu: float | None = None
+    per_session_budget_cu: float | None = None
     task_spec_paths: tuple = ()
     batch_spec: str | None = None
     warm_claim_policy: str = WARM_CLAIM_POLICY_DEFAULT
@@ -239,6 +246,32 @@ class Authorization:
                     "wave_cooldown_sec must be None or an integer "
                     f"{WAVE_COOLDOWN_MIN_SEC}..{WAVE_COOLDOWN_MAX_SEC}, "
                     f"got {self.wave_cooldown_sec!r}")
+        # v0.4.2 M042-4.2: budget caps. None omits the flag; a value
+        # must be a positive finite number (bool and non-numeric
+        # rejected), and per_session must be <= project when both are
+        # given. The controller re-checks both against the task
+        # ledger as the final review.
+        for _name in ("project_budget_cu", "per_session_budget_cu"):
+            _value = getattr(self, _name)
+            if _value is not None:
+                if isinstance(_value, bool) \
+                        or not isinstance(_value, (int, float)):
+                    raise ValueError(
+                        f"{_name} must be None or a positive number of CU, "
+                        f"got {_value!r}")
+                if (math.isnan(float(_value)) or math.isinf(float(_value))
+                        or float(_value) <= 0):
+                    raise ValueError(
+                        f"{_name} must be None or a positive number of CU, "
+                        f"got {_value!r}")
+        if (self.project_budget_cu is not None
+                and self.per_session_budget_cu is not None
+                and float(self.per_session_budget_cu)
+                > float(self.project_budget_cu)):
+            raise ValueError(
+                "per_session_budget_cu must be <= project_budget_cu, "
+                f"got per-session {self.per_session_budget_cu!r} > "
+                f"project {self.project_budget_cu!r}")
         # v0.4.0 M040-2: batch selection + warm-claim policy.
         if self.batch_spec is not None:
             if not isinstance(self.batch_spec, str) or not self.batch_spec.strip():
@@ -332,6 +365,12 @@ def to_wrapper_args(auth: Authorization, task_spec_path: Path | str | None = Non
         args += ["--queue-deadline-utc", auth.queue_deadline_utc]
     if auth.wave_cooldown_sec is not None:
         args += ["--wave-cooldown-sec", str(auth.wave_cooldown_sec)]
+    # v0.4.2 M042-4.2: budget caps. None omits the flag (controller
+    # defaults 30.00 / 25.00 CU apply); a value maps explicitly.
+    if auth.project_budget_cu is not None:
+        args += ["--project-budget-cu", str(auth.project_budget_cu)]
+    if auth.per_session_budget_cu is not None:
+        args += ["--per-session-budget-cu", str(auth.per_session_budget_cu)]
     return args
 
 

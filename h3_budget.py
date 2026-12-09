@@ -314,6 +314,45 @@ def classify_allocation_error(message: str) -> str:
     return "UNKNOWN_FATAL"
 
 
+def classify_wrapped_allocation_error(message: str) -> str:
+    """Classify a possibly WRAPPED allocation error (v0.4.2 M042-4.3).
+
+    The controller wraps the raw allocation error twice on the way out
+    of the allocation loop — ``GPU allocation failed (G4,
+    CAPACITY_TRANSIENT): <raw>; no fallback unless capacity failure``
+    and, when every round is exhausted, ``GPU allocation failed (G4):
+    <raw>; exhausted N round(s)`` — and the queue-metrics writer used
+    to feed the whole wrapper to classify_allocation_error(), which
+    returns UNKNOWN_FATAL whenever the raw text carries no 503/capacity
+    marker of its own. Three unwraps, in order:
+
+    1. An explicit class token in the wrapper — ``(G4,
+       CAPACITY_TRANSIENT)`` — is the recorded classification of the
+       observed error and wins outright.
+    2. Otherwise the ``; exhausted ... round(s)`` tail is stripped and
+       the inner payload is classified (it still carries the raw error
+       text, e.g. a 503).
+    3. Otherwise the full message is classified as before.
+
+    Returns one of AUTH_FATAL / QUOTA_EXCEEDED / CAPACITY_TRANSIENT /
+    TRANSPORT_TRANSIENT / AUTH_TRANSIENT / UNKNOWN_FATAL.
+    """
+    text = message or ""
+    explicit = re.search(
+        r"\((?:[^,()]+),\s*"
+        r"(AUTH_FATAL|QUOTA_EXCEEDED|CAPACITY_TRANSIENT|TRANSPORT_TRANSIENT"
+        r"|AUTH_TRANSIENT|UNKNOWN_FATAL)\)",
+        text)
+    if explicit:
+        return explicit.group(1)
+    inner = re.split(r";\s*exhausted\s+\S+\s+round\(s\)", text,
+                     flags=re.IGNORECASE)[0]
+    result = classify_allocation_error(inner)
+    if result != "UNKNOWN_FATAL":
+        return result
+    return classify_allocation_error(text)
+
+
 def compute_backoff_delay(round_idx: int, *, jitter_fn=None) -> float:
     """Compute the elastic backoff sleep for a 0-based round index.
 
