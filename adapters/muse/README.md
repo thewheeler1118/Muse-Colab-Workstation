@@ -28,7 +28,15 @@ running me".
    `--queue-timeout-hours` / `--queue-deadline-utc` /
    `--wave-cooldown-sec` / `--allocation-rounds`, warm pool
    `--keep-warm-ttl` (0 or 60..3600, clamped, never a startup
-   refusal) / `--warm-claim-policy strict|attempt-anyway`, and
+   refusal) / `--warm-claim-policy strict|attempt-anyway`,
+   budget caps `--project-budget-cu` / `--per-session-budget-cu`
+   (v0.4.2 M042-4.2: `Authorization.project_budget_cu` /
+   `per_session_budget_cu`, `None` omits the flag and the controller
+   defaults 30.00 / 25.00 CU apply; a value must be a positive finite
+   number and per-session must be <= project — batch semantics:
+   per-spec independent ledger cap + shared single-session cap, e.g.
+   `--project-budget-cu 40 --per-session-budget-cu 35` for 4+
+   same-machine runs), and
    `--restore-local` / `--no-restore-local`).
    Without `confirm_live=True` the mapping refuses.
 4. Handles Muse conversation messages and status reports

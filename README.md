@@ -31,10 +31,30 @@ Colab GPUs from a Drive-hosted model depot.
 - **Budget (task `h3-ab-20261111`)**: baseline 162.77 CU, max observed
   spent 18.58 CU (2026-11-12T09:49 UTC). Per-task independent 30 CU —
   never cumulative (see `docs/decisions/ADR-001.md`).
-- **Tests in this repo**: 1337 total (1337 via the CI entry point).
-  **1337 pass, 0 failures** (`python tests/run_ci_tests.py`); the
+- **Tests in this repo**: 1393 total (1393 via the CI entry point).
+  **1393 pass, 0 failures** (`python tests/run_ci_tests.py`); the
   plain discovery shows the same 2 asset-gated poster errors below —
   expected, not a regression.
+- **v0.4.2 (2026-12-09)**: batch self-heal (non-terminal runs with
+  execution evidence resume 0-CU from the Drive archive instead of
+  queueing a fresh GPU; 0-GPU `TASK_AUTHORIZED` orphans closed as
+  FAILED; the batch outer finally names the real per-spec error and
+  keeps a post-inference poll timeout at non-terminal
+  `GPU_STOP_CONFIRMED` for the next Drive self-heal), degraded-poll
+  fast escape (confirmed-STOPPED session raises at once; a finished
+  MP4 already on Drive is pulled back 0-CU and validated), dynamic
+  session-deadline refresh once a real positive rate appears,
+  same-batch VRAM keep-alive for the first N-1 specs (300 s floor),
+  wrapper + Muse adapter budget passthrough
+  (`--project-budget-cu` / `--per-session-budget-cu`), batch ledger
+  mis-write fix + per-spec `spec_observed_delta_cu` + wrapped
+  allocation-error classification, and the VM-restart-resilient queue
+  guardian `scripts/ensure_queue_alive.sh`. No Colab GPU was created
+  and no CU was spent for this release; live E2E not yet run;
+  production upgrade follows as a separate step after release (see
+  `CHANGELOG.md`). Batch budget semantics: per-spec independent
+  ledger cap (`--project-budget-cu`, default 30 CU) + shared
+  single-session cap (`--per-session-budget-cu`, default 25 CU).
 - **v0.4.1 (2026-12-08)**: watchdog abdication after cross-task
   warm-pool rebind (old watchdog exits 0 on its next poll instead of
   stopping the new task's GPU; prior watchdog pid recorded and
@@ -85,8 +105,8 @@ those two tests with a printed reason. Run the plain discovery locally
 only if the poster asset is present:
 
 ```bash
-python -m unittest discover -s tests -q   # 1337 tests, 2 poster-gated errors in a clean checkout
-python tests/run_ci_tests.py               # 1337 tests, 0 failures, 2 asset-gated skips
+python -m unittest discover -s tests -q   # 1393 tests, 2 poster-gated errors in a clean checkout
+python tests/run_ci_tests.py               # 1393 tests, 0 failures, 2 asset-gated skips
 ```
 
 ## Layout — flat repo root is deliberate (ADR-003)

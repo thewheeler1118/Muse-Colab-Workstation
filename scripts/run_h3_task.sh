@@ -46,10 +46,19 @@
 #   [--keep-warm-ttl SEC] [--warm-claim-policy strict|attempt-anyway]
 #   [--queue-timeout-hours H] [--queue-deadline-utc UTC]
 #   [--wave-cooldown-sec SEC] [--restore-local | --no-restore-local]
+#   [--project-budget-cu CU] [--per-session-budget-cu CU]
 # Multi-spec batch (v0.4.0 M040-2): repeat --task-spec, or pass one
 # --batch-spec file (a JSON list of spec paths / inline specs). The
 # batch runs on ONE GPU session; --production-task-id names the batch
 # and each spec keeps its own task_id / 30 CU ledger / RunManifest.
+# v0.4.2 M042-4.2: --project-budget-cu / --per-session-budget-cu
+# forward the explicitly authorised caps (defaults 30 / 25 CU).
+# Batch semantics: per-spec independent ledger cap
+# (--project-budget-cu, default 30 CU) + shared single-session cap
+# (--per-session-budget-cu, default 25 CU); e.g. 4+ same-machine runs
+# may explicitly pass --project-budget-cu 40 --per-session-budget-cu 35.
+# Both must be positive numbers; per-session must be <= project (the
+# controller's _validate_task_budgets re-checks against the ledger).
 # --keep-warm-ttl (v0.4.0 M040-2, REQ-07): 0 or 60..3600; a larger
 # value is clamped to 3600 (and to the session's remaining lifetime by
 # the controller) with a requested / cap / effective log, never a
@@ -69,6 +78,7 @@ DELIVER=0; AUTO_RECOVER=0; MAX_ATTEMPTS=""; TASK_DEADLINE=""; ALLOCATION_ROUNDS=
 RESTORE_LOCAL=0; NO_RESTORE_LOCAL=0
 WARM_CLAIM_POLICY=""
 QUEUE_TIMEOUT_HOURS=""; QUEUE_DEADLINE=""; WAVE_COOLDOWN_SEC=""
+PROJECT_BUDGET_CU=""; PER_SESSION_BUDGET_CU=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --confirm-live) CONFIRM_LIVE=1; shift ;;
@@ -91,12 +101,14 @@ while [ $# -gt 0 ]; do
     --queue-timeout-hours) QUEUE_TIMEOUT_HOURS="$2"; shift 2 ;;
     --queue-deadline-utc) QUEUE_DEADLINE="$2"; shift 2 ;;
     --wave-cooldown-sec) WAVE_COOLDOWN_SEC="$2"; shift 2 ;;
+    --project-budget-cu) PROJECT_BUDGET_CU="$2"; shift 2 ;;
+    --per-session-budget-cu) PER_SESSION_BUDGET_CU="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 if [ "$CONFIRM_LIVE" -ne 1 ]; then
   echo "REFUSED: run_h3_task.sh requires --confirm-live. This creates a paid GPU session." >&2
-  echo "Usage: $0 --confirm-live --production-task-id TASK (--task-spec SPEC | --variant A|B) --run-id h3-... [--deliver | --auto-recover] [--max-task-attempts N] [--task-deadline-utc UTC] [--queue-timeout-hours H] [--queue-deadline-utc UTC] [--wave-cooldown-sec SEC] [--allocation-rounds N|0|unlimited]" >&2
+  echo "Usage: $0 --confirm-live --production-task-id TASK (--task-spec SPEC | --variant A|B) --run-id h3-... [--deliver | --auto-recover] [--max-task-attempts N] [--task-deadline-utc UTC] [--queue-timeout-hours H] [--queue-deadline-utc UTC] [--wave-cooldown-sec SEC] [--project-budget-cu CU] [--per-session-budget-cu CU] [--allocation-rounds N|0|unlimited]" >&2
   exit 2
 fi
 if [ -n "$VARIANT" ] && [ "${#TASK_SPECS[@]}" -gt 0 ]; then echo "REFUSED: --variant and --task-spec conflict; pass exactly one" >&2; exit 2; fi
@@ -145,6 +157,26 @@ if [ -n "$WAVE_COOLDOWN_SEC" ]; then
     ''|*[!0-9]*) echo "REFUSED: --wave-cooldown-sec must be 60..3600" >&2; exit 2 ;;
     *) if [ "$WAVE_COOLDOWN_SEC" -lt 60 ] 2>/dev/null || [ "$WAVE_COOLDOWN_SEC" -gt 3600 ] 2>/dev/null; then echo "REFUSED: --wave-cooldown-sec must be 60..3600" >&2; exit 2; fi ;;
   esac
+fi
+# v0.4.2 M042-4.2: budget caps must be positive numbers; when both are
+# given, per-session must be <= project (the controller re-checks
+# against the task ledger as the final review).
+if [ -n "$PROJECT_BUDGET_CU" ]; then
+  case "$PROJECT_BUDGET_CU" in
+    ''|*[!0-9.]*|.*|*..*|.) echo "REFUSED: --project-budget-cu must be a positive number of CU" >&2; exit 2 ;;
+    *) if [ "$(echo "$PROJECT_BUDGET_CU" | awk '{print ($1 > 0)}')" != "1" ]; then echo "REFUSED: --project-budget-cu must be a positive number of CU" >&2; exit 2; fi ;;
+  esac
+fi
+if [ -n "$PER_SESSION_BUDGET_CU" ]; then
+  case "$PER_SESSION_BUDGET_CU" in
+    ''|*[!0-9.]*|.*|*..*|.) echo "REFUSED: --per-session-budget-cu must be a positive number of CU" >&2; exit 2 ;;
+    *) if [ "$(echo "$PER_SESSION_BUDGET_CU" | awk '{print ($1 > 0)}')" != "1" ]; then echo "REFUSED: --per-session-budget-cu must be a positive number of CU" >&2; exit 2; fi ;;
+  esac
+fi
+if [ -n "$PROJECT_BUDGET_CU" ] && [ -n "$PER_SESSION_BUDGET_CU" ]; then
+  if [ "$(echo "$PROJECT_BUDGET_CU $PER_SESSION_BUDGET_CU" | awk '{print ($2 > $1)}')" = "1" ]; then
+    echo "REFUSED: --per-session-budget-cu must be <= --project-budget-cu (got per-session ${PER_SESSION_BUDGET_CU} CU > project ${PROJECT_BUDGET_CU} CU)" >&2; exit 2
+  fi
 fi
 if [ -n "$BOOTSTRAP_MODE" ]; then
   case "$BOOTSTRAP_MODE" in
@@ -240,6 +272,8 @@ if [ -n "$WARM_CLAIM_POLICY" ]; then EXTRA+=(--warm-claim-policy "$WARM_CLAIM_PO
 if [ -n "$QUEUE_TIMEOUT_HOURS" ]; then EXTRA+=(--queue-timeout-hours "$QUEUE_TIMEOUT_HOURS"); fi
 if [ -n "$QUEUE_DEADLINE" ]; then EXTRA+=(--queue-deadline-utc "$QUEUE_DEADLINE"); fi
 if [ -n "$WAVE_COOLDOWN_SEC" ]; then EXTRA+=(--wave-cooldown-sec "$WAVE_COOLDOWN_SEC"); fi
+if [ -n "$PROJECT_BUDGET_CU" ]; then EXTRA+=(--project-budget-cu "$PROJECT_BUDGET_CU"); fi
+if [ -n "$PER_SESSION_BUDGET_CU" ]; then EXTRA+=(--per-session-budget-cu "$PER_SESSION_BUDGET_CU"); fi
 if [ "$DELIVER" -eq 1 ]; then
   exec "$PY" h3_controller.py deliver --execute --confirm-gpu --authorize-task-gpu --allow-g4 --allow-a100-highmem --fresh-inference --production-task-id "$TASK_ID" "${EXTRA[@]}"
 fi

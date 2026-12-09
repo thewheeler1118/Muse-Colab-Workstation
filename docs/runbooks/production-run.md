@@ -119,6 +119,28 @@ per-spec state is durable (`model_cache/h3_batch_state_<batch>.json`,
 0600): a VM restart re-entering the same command resumes only the
 unfinished specs.
 
+Batch budget semantics (v0.4.2 M042-4.2): per-spec independent ledger
+cap (`--project-budget-cu`, default 30 CU) + shared single-session
+cap (`--per-session-budget-cu`, default 25 CU). Both are explicitly
+authorised caps — pass them on the wrapper
+(`--project-budget-cu 40 --per-session-budget-cu 35` for 4+ same-machine
+runs) or through the Muse adapter (`project_budget_cu` /
+`per_session_budget_cu`); the controller re-checks them against the
+task ledger as the final review. Each completed spec's result and
+ledger also record `spec_observed_delta_cu` — the CU that spec
+observed being spent on the shared session (live-balance delta across
+it) — so the per-spec cost is readable without manually summing
+cumulative-vs-initial balances.
+
+VRAM keep-alive (v0.4.2 M042-4.1): in a multi-spec batch the first
+N-1 specs' remote `task.json` carries `keep_warm_ttl_sec` of
+max(user TTL, 300), so the resident ComfyUI `:8188` + VRAM weights
+survive the spec switch (saves the ~80 s reload of the 40 GB models;
+ephemeral tokens are still wiped on worker exit). The last spec
+strictly keeps the user-set value (default 0, immediate stop), and
+the session-level warm-pool arm in the outer finally also keeps the
+user-set value.
+
 ## Warm-pool claim (v0.4.0 M040-2)
 
 After a run, `--keep-warm-ttl SEC` (0 = pool disabled, otherwise
@@ -149,6 +171,73 @@ stale delivery-state write-back is logged as the warning
 `DELIVERY_STATE_STALE_WRITE`, never as ANOMALY — a true illegal
 task-state move still logs ANOMALY.
 
+Batch self-heal (v0.4.2 M042-1): before queueing a new GPU, the batch
+driver scans every still-pending spec for non-terminal Runs with real
+execution evidence (a session id, or a stage at/after GPU_ALLOCATED)
+and resumes them — a worker that already direct-uploaded to Drive
+with the session stopped recovers 0-CU from the Drive archive instead
+of re-queueing a fresh GPU. A wave that fails before any real GPU
+closes its pre-built `TASK_AUTHORIZED` manifests as FAILED with the
+note "0-GPU allocation failed before session creation" (0 GPU attempts
+consumed); they never linger as non-terminal orphans. A per-spec
+failure caught inside the batch loop is recorded per run and the
+outer finally names the real error: a run that failed before
+`INFERENCE_COMPLETED` is FAILED with that error, while a run that
+reached `INFERENCE_COMPLETED` and then lost its poll/comm channel
+stays at non-terminal `GPU_STOP_CONFIRMED` for the next Drive
+self-heal, with the caught exception in `transient_error` — never
+silently blank. Archive recovery from an already-stopped run
+(`GPU_STOP_CONFIRMED`) no longer requests the backward
+`VIDEO_VALIDATED` / `ARTIFACT_DURABLE` moves, so the benign recovery
+path logs no refused-backward-move ANOMALY.
+
+Degraded-poll fast escape (v0.4.2 M042-2): once the worker poll is
+degraded (3 consecutive failures), every retry first runs two
+control-plane checks that never depend on `colab exec` — session
+liveness (a confirmed STOPPED session raises at once instead of
+spinning until the budget wall time) and, when the run passed
+`MODELS_READY`, a Drive direct-upload probe (a finished MP4 already
+on Drive is downloaded to a temp file, fully validated, and the run
+recovers from the lost poll as `recovered_during_degraded_poll`,
+skipping the exec-dependent output check / download). In batch mode
+the remaining specs are then marked `session_exhausted` for the next
+wave, since the exec channel is lost.
+
+Session deadline refresh (v0.4.2 M042-3): a session built while the
+billing table had not ticked yet starts with the conservative rate
+ceiling (14.0 CU/h) as its watchdog hard deadline (~2h05m). Once the
+first real positive rate is read — after the first subtask completes,
+or when the batch enters a later subtask's budget recalc — the
+deadline is recomputed from the measured rate, CU already spent, the
+per-session cap, the subtask ledger hard-stop, and the 14400 s
+lifetime cap, and the watchdog record + GPU lease + ledger are
+updated synchronously, so the controller poll window and the watchdog
+hard deadline stay in sync without ever crossing a budget or lifetime
+red line.
+
+## Queue guardian (v0.4.2 M042-5)
+
+`scripts/ensure_queue_alive.sh` is the VM-restart-resilient re-entry
+for a queueing deliver: the queue state
+(`model_cache/h3_queue_state_<task>.json`) now also persists the
+task's idempotent `reentry` parameters (spec paths + public
+scheduling parameters only — never a token/secret, never
+`--authorize-new-task`, never `--run-id`). `--check` relaunches a
+still-`queueing` task only when its deadline has not passed and its
+TaskLock is not held by an active controller; delivered / paused /
+`queue_timeout` / failed tasks, a held lock, a past deadline, or a
+state without reentry parameters all return 0 silently (0 CU).
+`--pause <task>` atomically sets the queue status to `paused` so the
+guardian never relaunches after a manual SIGTERM pause;
+`--unpause <task>` restores it to `queueing`. Standard hookup
+(example only — mount it explicitly on the production host; this
+release mounts no live cron anywhere):
+
+```
+*/5 * * * * /path/to/repo/scripts/ensure_queue_alive.sh --check >> /path/to/repo/logs/queue_guardian_cron.log 2>&1
+@reboot sleep 60 && /path/to/repo/scripts/ensure_queue_alive.sh --check >> /path/to/repo/logs/queue_guardian_cron.log 2>&1
+```
+
 ## Standard launch templates (v0.4.0)
 
 1. **Single spec, persistent queue** — one script, one GPU, waits up
@@ -174,7 +263,10 @@ task-state move still logs ANOMALY.
    `--queue-deadline-utc <UTC>` (earlier than the timeout wins),
    `--allocation-rounds 1..N|0|unlimited` (unlimited needs a queue
    bound), `--warm-claim-policy strict|attempt-anyway` (default
-   `attempt-anyway`), `--no-restore-local`.
+   `attempt-anyway`), `--no-restore-local`, and explicitly authorised
+   budget caps `--project-budget-cu 40 --per-session-budget-cu 35`
+   for 4+ same-machine runs (defaults 30 / 25 CU; per-session must be
+   <= project, and the controller re-checks both against the ledger).
 
 ## Launch scheduling rules (v0.3.2 R6)
 
