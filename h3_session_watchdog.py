@@ -169,6 +169,61 @@ def record_session(session_id: str, gpu: str, run_id: str, deadline_utc: str, pa
     return rec
 
 
+def ensure_active_managed_record(session_id: str, *,
+                                 production_task_id: str = "",
+                                 run_id: str = "",
+                                 deadline_utc: str = "",
+                                 gpu: str = "",
+                                 started_at_utc: str = "",
+                                 path: Path = STATE_PATH) -> dict:
+    """Atomically ensure an `active` managed record for a session
+    that is KNOWN live (v0.4.3 M043-2).
+
+    Used by batch-aware resume after a host restart: the remote GPU
+    is ACTIVE and healthy, but the local record may be missing or
+    stale (the old controller/watchdog died with the host). The
+    repair preserves the original started_at_utc (session-lifetime
+    accounting must not restart), fills only missing identity
+    fields, and moves status to active. Callers must have verified
+    the session is really ACTIVE first — this never resurrects a
+    session on its own authority. Returns the record."""
+    if not session_id:
+        raise ValueError("ensure_active_managed_record needs a session id")
+    with _state_lock(path):
+        sessions = load_managed_sessions(path)
+        rec = next((x for x in sessions
+                    if x.get("session_id") == session_id), None)
+        if rec is None:
+            rec = {
+                "session_id": session_id,
+                "gpu": gpu,
+                "run_id": run_id,
+                "production_task_id": production_task_id,
+                "started_at_utc": started_at_utc or _utc_now(),
+                "deadline_utc": deadline_utc,
+                "status": "active",
+                "version": 1,
+                "last_updated_at_utc": _utc_now(),
+            }
+            sessions.append(rec)
+        else:
+            rec["status"] = "active"
+            if production_task_id and not rec.get("production_task_id"):
+                rec["production_task_id"] = production_task_id
+            if run_id and not rec.get("run_id"):
+                rec["run_id"] = run_id
+            if deadline_utc and not rec.get("deadline_utc"):
+                rec["deadline_utc"] = deadline_utc
+            if gpu and not rec.get("gpu"):
+                rec["gpu"] = gpu
+            if started_at_utc and not rec.get("started_at_utc"):
+                rec["started_at_utc"] = started_at_utc
+            rec["version"] = int(rec.get("version") or 0) + 1
+            rec["last_updated_at_utc"] = _utc_now()
+        save_managed_sessions(sessions, path)
+    return rec
+
+
 def confirm_session_active(session_id: str, path: Path = STATE_PATH) -> dict | None:
     """Move an `allocating` record to `active` after the CLI `new` call
     returned (TASK-006 P1-B). Returns the record, or None when not found

@@ -178,7 +178,7 @@ class DeliverTest(unittest.TestCase):
     def test_archive_recovery_completes_without_new_attempt(self):
         _manifest(self.root, "run-1", "COMPLETED_AWAITING_ARCHIVE")
 
-        def _resume(args):
+        def _resume(args, **_kw):  # v0.4.3 preserve_warm_for_batch
             rm.update_run(self.root, "run-1", task_state="DRIVE_VERIFIED",
                           artifacts={"drive_file_id": "drive-file-1"},
                           session_state="STOPPED",
@@ -378,7 +378,7 @@ class DeliverTest(unittest.TestCase):
         _manifest(self.root, "run-1", "VIDEO_VALIDATED")
         _ledger(self.root)
 
-        def _resume(args):
+        def _resume(args, **_kw):  # v0.4.3 preserve_warm_for_batch
             rm.update_run(self.root, "run-1", task_state="FAILED",
                           session_state="STOPPED",
                           last_error="Remote worker failed")

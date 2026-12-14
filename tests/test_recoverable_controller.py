@@ -599,6 +599,9 @@ class ResumeLiveSessionTest(_ResumeBase):
         self._po(hc, "allowed_runtime_seconds", return_value=3600)
         self._po(hc, "wait_for_worker",
                  return_value=_state(stage="VIDEO_READY", output=DONE))
+        # v0.4.3 M043-2: resume re-arms the local watchdog before
+        # polling; the spawn itself is covered in test_v043_m2.
+        self._po(hc, "_start_watchdog", return_value=mock.Mock())
         self._finish_mocks()
         result = hc._resume_run(self._args())
         self.assertEqual(result["delivery"]["drive_file_id"], "drive-file-3")

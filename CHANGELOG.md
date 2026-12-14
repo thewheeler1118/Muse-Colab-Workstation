@@ -1,5 +1,125 @@
 # CHANGELOG
 
+## v0.4.3 — 2026-12-14 (TASK-RELEASE-V043, Issue #32)
+
+Release status: `V043_OFFLINE_VERIFIED` (1419 offline tests, 0
+failures, incl. 26 new v0.4.3 tests; GitHub Actions 6/6 checks on
+the PR HEAD) — `V043_LIVE_E2E_NOT_YET_RUN` (no GPU session was
+started, no CU spent for this release; the fixes target failure
+classes proven live by the multi-script batch runs of 2026-12-10
+and 2026-12-12, and must be proven live with a NEW task id and a
+NEW budget ledger after release).
+
+No default budget / safety-constant changes: 30 CU/task, 25
+CU/session, 0.75 CU cleanup reserve, 14400 s cap, TaskLock,
+tri-state shutdown, and the strict session pre-registration are
+unchanged. `GPU_ATTEMPT_PLAN` stays `("G4", "G4", "A100_HIGH_MEM")`.
+The only new caps are the inference-timeout ceiling (1800 ->
+3600 s, still bounded by the outer budget/watchdog lines) and the
+documented three-spec template parameters
+(`--project-budget-cu 35 --per-session-budget-cu 32`, explicitly
+authorised per task, re-checked against each ledger).
+
+### M043-1 — inference-timeout double deduction + 3600 s cap + admission
+
+- The batch `_idx >= 1` warm dispatch passed the wave `start` as
+  the deadline base while `_budget_i` was already the remaining
+  wall time, deducting queueing + prior-spec inference a second
+  time (345-frame Full: 3778 s remaining computed as a 140 s
+  inference timeout; the other batch: 4036 s -> 861 s). The base
+  is now taken before dispatch (`_deadline_base`) and passed in;
+  the warm-claim first-spec dispatch uses its claim-completion
+  base the same way.
+- `INFERENCE_TIMEOUT_MAX_SEC = 3600` replaces the 1800 s cap at
+  all three task.json sites (legacy bootstrap, bundled Stage-2,
+  warm dispatch) via `_inference_timeout_sec`: A100 294-frame
+  inference measures 1766-1778 s and 345 frames ~2080 s, so 1800 s
+  killed valid specs by construction.
+- `required_spec_wall_seconds(spec, gpu_model)`: G4
+  `max(1200, ceil(frames*4.5)+300)` (294f=1623 s, 345f=1853 s);
+  A100/other/unknown `max(1800, ceil(frames*7.2)+360)`
+  (294f=2477 s, 345f=2844 s). Batch admission for `_idx >= 1`
+  checks remaining lifetime, per-session remainder, and the
+  computed budget against it: a spec that cannot fit this session
+  but affords a fresh one is `session_exhausted` (0 attempts
+  consumed, rest rolls to a new card); only a spec whose own
+  ledger/headroom cannot afford any session is
+  `failed`/`budget_insufficient`. Doomed inference never starts.
+- Every task.json generation records `spec_timeout_budget_computed`
+  (run_id, variant, gpu_model, frames, budget_sec, elapsed_sec,
+  inference_timeout_sec, required_wall_sec, rate_cu_h,
+  session_spent_cu).
+
+### M043-2 — batch-aware resume warm handoff
+
+- `_deliver_batch` self-heal passes `preserve_warm_for_batch=True`
+  to `_resume_one` -> `_resume_run_inner` -> `_resume_finish` when
+  sibling specs are still pending with attempts left. Single-task
+  deliver and manual resume keep the default False (zero change).
+- Re-entering `wait_for_worker` on an ACTIVE session first re-arms
+  the local watchdog when the recorded pid is not that session's
+  live watchdog (host restart took the original): the managed
+  record is atomically ensured active
+  (`ensure_active_managed_record`, preserving `started_at_utc`)
+  and a fresh readiness-gated watchdog starts — never naked
+  polling.
+- `_resume_finish` with preservation archives online while the
+  session stays ACTIVE (video safe first), then checks, fail-
+  closed: session still ACTIVE; remaining lifetime >= 1200 s;
+  `h3_warm_health_probe.py` reports `MUSE_WARM_HEALTH_OK`; managed
+  active record ensured and a lease exists. All pass: park warm
+  600 s (clipped by lifetime/budget deadline) with the full
+  claim fields, `TASK_COMPLETED`/`WARM_POOLED`, audit
+  `batch_resume_warm_preserved`; the next spec claims the same
+  session via `_try_claim_warm_session`. Any failure stops and
+  verifies the session, `TASK_COMPLETED` (STOPPED).
+- Orphan fallback: if the batch call exits with a self-heal-parked
+  session still `warm_idle` under its resume expiry (never
+  claimed), it is stopped before the verdict returns — no orphan
+  warm card burning CU.
+
+### M043-3 — probe hardening + pre-worker infra exemption
+
+- `probe_actual_gpu`: deterministic hardware rejection (model
+  mismatch / VRAM insufficient / unauthorised choice) raises
+  immediately, never retried; every other cold-start exec failure
+  (channel, timeout, non-zero exit, empty/incomplete output)
+  retries up to 4 attempts, 10/15/25 s apart, recording
+  `gpu_probe_transient_retry`.
+- A cold run that obtained a GPU (`last_verified_stage` exactly
+  `GPU_ALLOCATED`), died before the worker launched
+  (`launch_worker` not done, non-deterministic error), and whose
+  session is confirmed STOPPED records `PRE_WORKER_INFRA_FAILED`;
+  `_attempts_used` exempts such runs, at most
+  `MAX_PRE_WORKER_INFRA_EXEMPTIONS = 2` per task_id (the third
+  counts normally).
+
+### M043-4 — queue terminal closure + absolute deadline + templates
+
+- Every terminal batch/single deliver verdict persists its queue
+  status (`batch_partial`/`deterministic_error`/
+  `attempts_exhausted`/`loop_guard`/`delivery_*`/`archive_failed`/
+  `blocked_*`/`resume_refused`/`budget_insufficient` -> `failed`;
+  `batch_archive_pending` -> `awaiting_archive`; delivered /
+  queue_timeout as before). `live_unreadable` stays `queueing`
+  (transient; the guardian retries). The guardian no longer
+  relaunches a finished queue every 5 minutes.
+- `_queue_reentry_params(args, queue_deadline)` locks the resolved
+  absolute `queue_deadline_utc` into the reentry block and omits
+  the relative `queue_timeout_hours` (kept only as 0 for an
+  unbounded queue): guardian re-entry resumes the original window
+  instead of restarting 24 h. `ensure_queue_alive.sh --check`
+  closes an expired `queueing` queue atomically as
+  `queue_timeout` with a closure log line; `deliver_task`
+  re-entry past the deadline persists `queue_timeout` and returns
+  gracefully.
+- Docs: README, `adapters/muse/README.md`, and
+  `docs/runbooks/production-run.md` keep the 1-2 spec templates
+  and add the three-spec collection template (294f + 294f + 345f,
+  `--project-budget-cu 35 --per-session-budget-cu 32`; G4 ~11 CU,
+  A100 ~22.3 + 0.75 ~= 23.1 CU, 32 CU cap leaves one-card
+  headroom).
+
 ## v0.4.2 — 2026-12-09 (TASK-RELEASE-V042)
 
 Release status: `V042_RELEASE_PUBLISHED` / `OFFLINE_VERIFIED`

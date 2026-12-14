@@ -170,7 +170,7 @@ class DeliverBatchSelfHealTest(unittest.TestCase):
         self.addCleanup(mock.patch.stopall)
         self.addCleanup(self.td.cleanup)
 
-    def _fake_resume_one(self, task_id, run_id):
+    def _fake_resume_one(self, task_id, run_id, **_kw):  # v0.4.3 preserve flag
         # The real _resume_one would walk the manifest to
         # TASK_COMPLETED via DRIVE_VERIFIED; the fake mirrors the
         # legal forward walk only.

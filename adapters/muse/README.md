@@ -104,6 +104,16 @@ The adapter emits these through `scripts/run_h3_task.sh` (see
 
    `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --production-task-id <batch_id> --authorize-new-task --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2`
 
+3. **Three-spec collection, one session (v0.4.3)** — e.g. 294f +
+   294f + 345f on the same GPU, with explicitly authorised caps
+   `--project-budget-cu 35 --per-session-budget-cu 32`. On G4 the
+   three specs burn only ~11 CU, but on A100 (13.1 CU/h) they need
+   ~22.3 CU + 0.75 CU reserve ~= 23.1 CU; the 32 CU per-session cap
+   leaves enough headroom to finish all three on one A100 instead
+   of rolling the last spec to a fresh card.
+
+   `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --task-spec config/<task-full>.json --production-task-id <batch_id> --authorize-new-task --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2 --project-budget-cu 35 --per-session-budget-cu 32`
+
 ## Launch scheduling (v0.3.2 R6)
 
 The adapter surfaces the controller's launch rules; it never

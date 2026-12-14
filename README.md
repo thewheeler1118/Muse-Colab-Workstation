@@ -31,10 +31,25 @@ Colab GPUs from a Drive-hosted model depot.
 - **Budget (task `h3-ab-20261111`)**: baseline 162.77 CU, max observed
   spent 18.58 CU (2026-11-12T09:49 UTC). Per-task independent 30 CU —
   never cumulative (see `docs/decisions/ADR-001.md`).
-- **Tests in this repo**: 1393 total (1393 via the CI entry point).
-  **1393 pass, 0 failures** (`python tests/run_ci_tests.py`); the
+- **Tests in this repo**: 1419 total (1419 via the CI entry point).
+  **1419 pass, 0 failures** (`python tests/run_ci_tests.py`); the
   plain discovery shows the same 2 asset-gated poster errors below —
   expected, not a regression.
+- **v0.4.3 (2026-12-14)**: multi-script cross-restart same-session
+  continuation — inference-timeout double-deduction fix (per-spec
+  deadline base, cap 1800 -> 3600 s, per-GPU/frame admission
+  `required_spec_wall_seconds`, `spec_timeout_budget_computed`
+  audit), batch-aware resume warm handoff (online archive, then a
+  healthy ACTIVE session parks warm for the remaining specs instead
+  of being stopped after a host restart; fail-closed health checks,
+  orphan-warm stop fallback, resume watchdog re-arm),
+  `probe_actual_gpu` transient retries (4 attempts; deterministic
+  hardware rejection never retried) + `PRE_WORKER_INFRA_FAILED`
+  attempt exemption (max 2 per task), and queue terminal-state
+  closure with the absolute `queue_deadline_utc` locked into
+  guardian re-entry (no more 24 h extension per re-entry). No Colab
+  GPU was created and no CU was spent for this release; live E2E
+  not yet run (see `CHANGELOG.md`).
 - **v0.4.2 (2026-12-09)**: batch self-heal (non-terminal runs with
   execution evidence resume 0-CU from the Drive archive instead of
   queueing a fresh GPU; 0-GPU `TASK_AUTHORIZED` orphans closed as
@@ -105,8 +120,8 @@ those two tests with a printed reason. Run the plain discovery locally
 only if the poster asset is present:
 
 ```bash
-python -m unittest discover -s tests -q   # 1393 tests, 2 poster-gated errors in a clean checkout
-python tests/run_ci_tests.py               # 1393 tests, 0 failures, 2 asset-gated skips
+python -m unittest discover -s tests -q   # 1419 tests, 2 poster-gated errors in a clean checkout
+python tests/run_ci_tests.py               # 1419 tests, 0 failures, 2 asset-gated skips
 ```
 
 ## Layout — flat repo root is deliberate (ADR-003)
@@ -187,6 +202,12 @@ python scripts/verify_manifest.py
 #    the last spec. --keep-warm-ttl is only for arming a warm pool for a LATER,
 #    separate task to claim.
 ./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --production-task-id <batch_id> --authorize-new-task --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2
+# 3. Three-spec collection (e.g. 294f + 294f + 345f), one session (v0.4.3):
+#    --project-budget-cu 35 --per-session-budget-cu 32. On G4 the three specs
+#    burn only ~11 CU, but on A100 (13.1 CU/h) they need ~22.3 CU + 0.75 CU
+#    reserve ~= 23.1 CU; a 32 CU per-session cap leaves enough headroom to
+#    finish all three on one A100 instead of rolling the last spec.
+./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --task-spec config/<task-full>.json --production-task-id <batch_id> --authorize-new-task --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2 --project-budget-cu 35 --per-session-budget-cu 32
 ```
 
 ## CI is offline only
