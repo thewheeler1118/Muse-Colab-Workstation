@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-12-09",
+  "generated_utc": "2026-12-14",
   "source": "~/workspace/Muse_Colab_H3_Drive_v3/ (production baseline; verbatim copies SHA-256-verified at migration)",
   "note": "Every file in this repo except SOURCE_MANIFEST.json itself. Regenerate after any change; verify with scripts/verify_manifest.py. Excluded by policy and therefore absent: model weights, poster binary, MP4s, live ledgers/sessions/depot state, .venv, __pycache__.",
   "files": [
@@ -41,8 +41,8 @@
     },
     {
       "path": "CHANGELOG.md",
-      "size_bytes": 82090,
-      "sha256": "e4bbf5206f40086aa0f4bf889efb256c4630c1a9b4bb51de08a6468728490bad",
+      "size_bytes": 88412,
+      "sha256": "d3eee57972d9ac8d1fdf034fc1ae2d5594ba1c1f36c982dcb9b616dfc751147c",
       "role": "Supporting file"
     },
     {
@@ -53,8 +53,8 @@
     },
     {
       "path": "README.md",
-      "size_bytes": 12557,
-      "sha256": "690c52eda4d8b4072c7dbb605ba6cdc1c66de4f0e3d9f72ee49d0c4f6ffe74af",
+      "size_bytes": 14194,
+      "sha256": "588001b4a1ae713fc8b2b481c03b3899f4b23f29abf17bed552343f25f068d7d",
       "role": "Supporting file"
     },
     {
@@ -65,8 +65,8 @@
     },
     {
       "path": "adapters/muse/README.md",
-      "size_bytes": 7234,
-      "sha256": "5f77e1b141ea84abad35c8a8ea6143e2279b36e5f901729cba9d718ee5852a76",
+      "size_bytes": 8010,
+      "sha256": "e59d29db9397ede0cea77c06656d17a95f73035b17cf8d1febe698428e390662",
       "role": "Supporting file"
     },
     {
@@ -533,8 +533,8 @@
     },
     {
       "path": "docs/runbooks/production-run.md",
-      "size_bytes": 17279,
-      "sha256": "aa729013b32f716d398a20e7355c7c6e53f01ba413e000e1f6ac067a5ab4a8cd",
+      "size_bytes": 18241,
+      "sha256": "517674b568decafd4a20b140c6c6654950c09ba60f53426602280dcb891554b5",
       "role": "Documentation / evidence"
     },
     {
@@ -671,8 +671,8 @@
     },
     {
       "path": "h3_controller.py",
-      "size_bytes": 486295,
-      "sha256": "65eaf98fd5bdd9c9f64bd4fee203315958618de1dbcd6e56d8677d21388f2355",
+      "size_bytes": 518353,
+      "sha256": "ab5e756f8e97226ec4e8f6237b75c74a41c1a5a7f29587311ddb4143f9d715b3",
       "role": "Run orchestration: preflight, allocation, mount, worker exec, download, stop"
     },
     {
@@ -797,8 +797,8 @@
     },
     {
       "path": "h3_session_watchdog.py",
-      "size_bytes": 40293,
-      "sha256": "38b2eb3a4a722adb2c8db756e92b3a890e0ce0dc2f8ff10832923fa8e065799f",
+      "size_bytes": 42835,
+      "sha256": "9bb5dbc5f1064de7c3a5350bdd2098fba3a4f653bbbe55757b8506c9574443e2",
       "role": "Managed-session registry, deadline watchdog, stop + reconcile"
     },
     {
@@ -959,8 +959,8 @@
     },
     {
       "path": "scripts/ensure_queue_alive.sh",
-      "size_bytes": 10639,
-      "sha256": "9606f4fc61ce6d452eeb6846bea5f6f5faf92cf00f5a091b502afe875a774932",
+      "size_bytes": 11886,
+      "sha256": "d3f2d8ecd163ab44d2cb8662cec2227db6ce155193766111cd686c480cf2a366",
       "role": "Operator wrapper / offline check"
     },
     {
@@ -1103,8 +1103,8 @@
     },
     {
       "path": "tests/test_deliver.py",
-      "size_bytes": 25070,
-      "sha256": "ee8587d81701b644dd9e410691605cd5b5cc77009c38d699a6a04bf28c3c9658",
+      "size_bytes": 25152,
+      "sha256": "9e55b69cdcb429d0de83a4a741cdbe55e8532512b808a576ebe0807d901434fa",
       "role": "Tests"
     },
     {
@@ -1223,8 +1223,8 @@
     },
     {
       "path": "tests/test_recoverable_controller.py",
-      "size_bytes": 34012,
-      "sha256": "ee2f06d40dd91cf0ffb02ee5a923bba3a93907168ba51b672d356f0f12502ea4",
+      "size_bytes": 34208,
+      "sha256": "1dcd2c7e4c8b7c0373a9dd2130f02d38b04b399888d98f71370f79396006ae94",
       "role": "Tests"
     },
     {
@@ -1439,8 +1439,8 @@
     },
     {
       "path": "tests/test_v042_m1_selfheal.py",
-      "size_bytes": 18488,
-      "sha256": "518d8f2b1388a36142a5b09ac74bf223fc33cafe2fe4a5403e5ecf848b10ee80",
+      "size_bytes": 18519,
+      "sha256": "8ccda858263bdb7bfc76d6fe3a9a1aeffb632e93d411cce1fdb209bb0442fe13",
       "role": "Tests"
     },
     {
@@ -1465,6 +1465,30 @@
       "path": "tests/test_v042_m5_queue_guardian.py",
       "size_bytes": 9876,
       "sha256": "5877a92d431b8488c951173c1865ab863171b742a73161f92263b3c7e54eb3ce",
+      "role": "Tests"
+    },
+    {
+      "path": "tests/test_v043_m1_timeout_admission.py",
+      "size_bytes": 8159,
+      "sha256": "48afb1f2d38390f1bbd9dd555dcd64631ad70c08a723d1c5b4765f932c917b8e",
+      "role": "Tests"
+    },
+    {
+      "path": "tests/test_v043_m2_batch_warm_resume.py",
+      "size_bytes": 17643,
+      "sha256": "516ced8729b6791fd609b86ed07194c4a39c1fddd2ced2b4fbecbba43465cae6",
+      "role": "Tests"
+    },
+    {
+      "path": "tests/test_v043_m3_probe_exemption.py",
+      "size_bytes": 5237,
+      "sha256": "69210eb67fcc88fad731cdec1d40963b740b6f4b621234c8955a232a0ac17b2b",
+      "role": "Tests"
+    },
+    {
+      "path": "tests/test_v043_m4_queue_terminal.py",
+      "size_bytes": 8202,
+      "sha256": "ad0bba758c5d1f2736efc8e92f75b87fb22adc800546fbdb589bb791223c2f5e",
       "role": "Tests"
     },
     {

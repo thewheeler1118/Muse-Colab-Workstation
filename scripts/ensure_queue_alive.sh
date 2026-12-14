@@ -22,7 +22,8 @@
 # itself, it only relaunches the operator's own deliver command):
 #   queueing + deadline in the future (or unbounded) + lock free
 #       -> relaunch in the background, log it, exit 0
-#   delivered / paused / queue_timeout / failed, lock still held,
+#   delivered / paused / queue_timeout / failed / awaiting_archive,
+#   lock still held,
 #   deadline past, or no reentry parameters -> silent return 0
 # --pause atomically sets the queue status to "paused": after a manual
 # SIGTERM pause the guardian never relaunches that task until
@@ -217,13 +218,36 @@ def _check_one(task_id):
     if state.get("status") != "queueing":
         return (f"skip {task_id}: status "
                 f"{state.get('status')!r} is not queueing")
-    deadline = state.get("queue_deadline_utc")
+    deadline = state.get("queue_deadline_utc") or (
+        state.get("reentry") or {}).get("queue_deadline_utc")
     if deadline:
         parsed = _parse_deadline(deadline)
         if parsed is None:
             return f"skip {task_id}: unparseable queue_deadline_utc"
         if datetime.datetime.now(datetime.timezone.utc) >= parsed:
-            return f"skip {task_id}: queue deadline {deadline} reached"
+            # v0.4.3 M043-4: an expired queueing queue is closed
+            # atomically as queue_timeout (with one closure log
+            # line), never relaunched and never left queueing.
+            state["status"] = "queue_timeout"
+            state["queue_deadline_utc"] = deadline
+            reentry = dict(state.get("reentry") or {})
+            reentry["queue_deadline_utc"] = deadline
+            if reentry.get("queue_timeout_hours") != 0:
+                reentry.pop("queue_timeout_hours", None)
+            state["reentry"] = reentry
+            state["updated_at_utc"] = _utc_now_iso()
+            _atomic_write_state(path, state)
+            logs_dir = REPO / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            log_path = logs_dir / (
+                f"queue_guardian_{_sanitise_task_id(task_id)}.log")
+            with open(log_path, "a", encoding="utf-8") as log_fp:
+                log_fp.write(
+                    f"{_utc_now_iso()} guardian queue_timeout: "
+                    f"{task_id} deadline {deadline} reached; "
+                    f"queue closed\n")
+            return (f"queue_timeout {task_id}: queue deadline "
+                    f"{deadline} reached; status closed")
     reentry = state.get("reentry")
     if not isinstance(reentry, dict) or not reentry:
         return f"skip {task_id}: no reentry parameters persisted"

@@ -268,6 +268,21 @@ release mounts no live cron anywhere):
    for 4+ same-machine runs (defaults 30 / 25 CU; per-session must be
    <= project, and the controller re-checks both against the ledger).
 
+3. **Three-spec collection, one session (v0.4.3)** — e.g. 294f +
+   294f + 345f same-machine, recommended parameters
+   `--project-budget-cu 35 --per-session-budget-cu 32`:
+
+   `./scripts/run_h3_task.sh --confirm-live --deliver --task-spec config/<task-a>.json --task-spec config/<task-b>.json --task-spec config/<task-full>.json --production-task-id <batch_id> --authorize-new-task --queue-timeout-hours 24 --wave-cooldown-sec 600 --max-task-attempts 2 --project-budget-cu 35 --per-session-budget-cu 32`
+
+   Rationale: on G4 the three specs burn only ~11 CU, but on A100
+   (13.1 CU/h) they need ~22.3 CU + 0.75 CU cleanup reserve
+   ~= 23.1 CU. Setting the per-session cap to 32 CU ensures that
+   even when allocation lands on A100, one card holds enough
+   headroom to run all three specs back to back. The caps are
+   explicitly authorised per task and re-checked against each
+   spec's ledger; defaults (30 / 25 CU) stay unchanged for 1-2
+   spec runs.
+
 ## Launch scheduling rules (v0.3.2 R6)
 
 Allocation order is G4 first, always (`GPU_ATTEMPT_PLAN = (G4, G4,
