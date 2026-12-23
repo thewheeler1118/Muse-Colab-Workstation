@@ -13,10 +13,14 @@ Plans and *simulates* the single-acquisition dual-engine order:
 
 Safety valves, checked before every simulated unit: batch CU cap,
 balance floor, absolute hard deadline, and the session wall clock.
-The wall clock defaults to 4.0 h and anything above that is REFUSED:
-14400 s (h3_budget.MAX_SESSION_SECONDS) is the current safety ceiling
-mirrored in config/job/adapter, and a 10 h session needs its own PR
-plus live verification -- it is not a parameter tweak.
+The wall clock defaults to 4.0 h and may be specified per task up to
+12.0 h (user decision 2026-12-23); above 4.0 h a WARNING is printed:
+14400 s (h3_budget.MAX_SESSION_SECONDS) remains the H3 controller-side
+safety ceiling mirrored in config/job/adapter and is NOT changed by
+this parameter, a longer live session is NOT_VERIFIED, and it must be
+backstopped jointly by --batch-cu-cap, --min-balance-floor-cu,
+--hard-deadline-iso and per-unit Drive checkpoints. Values <= 0 or
+> 12.0 h are refused.
 
 This runner is dry-run only. Non-dry-run invocation fails closed.
 Simulated outputs are ``*.dryrun.json`` markers, never fake MP4s.
@@ -35,7 +39,11 @@ from pathlib import Path
 from dual_engine_manifest import load_manifest, validate_manifest
 from h3_budget import MAX_SESSION_SECONDS
 
-MAX_WALLCLOCK_HOURS = MAX_SESSION_SECONDS / 3600.0  # 4.0
+DEFAULT_WALLCLOCK_HOURS = MAX_SESSION_SECONDS / 3600.0  # 4.0
+# Per-task wall clock may be raised to 12 h (with a WARNING); this does
+# NOT raise h3_budget.MAX_SESSION_SECONDS or its config/job/adapter
+# mirrors on the H3 controller side.
+MAX_WALLCLOCK_HOURS = 12.0
 BONUS_MIN_REMAINING_CU = 20.0
 BONUS_MIN_REMAINING_WALL_SECONDS = 1800.0
 _PRIORITY_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
@@ -58,19 +66,28 @@ def _parse_iso(value):
 
 def check_wallclock_hours(hours) -> float:
     if hours is None:
-        return MAX_WALLCLOCK_HOURS
+        return DEFAULT_WALLCLOCK_HOURS
     hours = float(hours)
-    if hours <= 0:
-        raise ValueError(f"session wallclock must be > 0 h, got {hours}")
-    if hours > MAX_WALLCLOCK_HOURS:
+    if hours <= 0 or hours > MAX_WALLCLOCK_HOURS:
         raise ValueError(
-            f"session wallclock {hours} h refused: the current safety "
-            f"ceiling is {MAX_SESSION_SECONDS} s "
-            f"({MAX_WALLCLOCK_HOURS} h, h3_budget.MAX_SESSION_SECONDS, "
-            "mirrored in config/job/adapter). A longer session (e.g. "
-            "10 h) requires its own PR changing every mirror plus "
-            "live verification; it is not accepted as a parameter.")
+            f"session wallclock must be > 0 h and <= "
+            f"{MAX_WALLCLOCK_HOURS} h, got {hours}")
     return hours
+
+
+def wallclock_warning(hours) -> str | None:
+    """WARNING line for >4 h wall clocks, else None."""
+    if hours <= DEFAULT_WALLCLOCK_HOURS:
+        return None
+    return (
+        f"WARNING: session wallclock {hours} h exceeds the original "
+        f"{MAX_SESSION_SECONDS} s / {DEFAULT_WALLCLOCK_HOURS} h safety "
+        "ceiling (h3_budget.MAX_SESSION_SECONDS, mirrored in "
+        "config/job/adapter; unchanged by this parameter). A longer "
+        "live session is NOT_VERIFIED and must be backstopped jointly "
+        "by --batch-cu-cap, the balance floor "
+        "(--min-balance-floor-cu), --hard-deadline-iso, and per-unit "
+        "Drive checkpoints.")
 
 
 def plan_buckets(manifest, done_ids=(), has_interpolation_lora=False):
@@ -142,6 +159,9 @@ def run_dry_run(manifest, output_dir, batch_cu_cap=None,
             f"{e['unit_id'] or '-'}:{e['field']}: {e['message']}"
             for e in errors))
     wall_hours = check_wallclock_hours(session_wallclock_hours)
+    warning = wallclock_warning(wall_hours)
+    if warning:
+        log(warning)
     wall_seconds = wall_hours * 3600.0
     deadline = _parse_iso(hard_deadline_iso)
     start = _parse_iso(now) or datetime.datetime.now(
@@ -318,7 +338,11 @@ def main(argv=None) -> int:
                         default=None)
     parser.add_argument("--hard-deadline-iso", default=None)
     parser.add_argument("--session-wallclock-hours", type=float,
-                        default=None)
+                        default=None,
+                        help="session wall clock in hours: default "
+                             "4.0, per-task up to 12.0; >4.0 prints "
+                             "a WARNING (original 14400 s ceiling, "
+                             "long live session NOT_VERIFIED)")
     parser.add_argument("--has-interpolation-lora",
                         action="store_true",
                         help="depot probe found an interpolation LoRA")

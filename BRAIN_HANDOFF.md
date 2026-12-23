@@ -33,20 +33,23 @@
   fallback without an interpolation LoRA) → P3 Bonus Pool gated on
   remaining CU > 20 and remaining wall > 30 min; CU cap / balance
   floor / hard deadline / wall-clock valves; `RUN_LEDGER.jsonl`
-  append+fsync resume. Wall clock > 4.0 h refused (14400 s ceiling).
+  append+fsync resume. Wall clock defaults to 4.0 h, per-task up to
+  12.0 h; > 4.0 h prints a WARNING (original 14400 s ceiling, long
+  live session NOT_VERIFIED, backstopped by batch CU cap / balance
+  floor / hard deadline / per-unit Drive checkpoints).
 - `review_reroll.py` — contact-sheet plan (first/25/50/75/last),
   real ffmpeg extraction, `REVIEW_QUEUE.json` re-roll export with
   re-validation.
 - `schemas/` (JSON Schema + mixed sample manifest), `templates/`,
-  `docs/ARCHITECTURE_V05_DUAL_ENGINE.md`, 35 new unittest tests.
+  `docs/ARCHITECTURE_V05_DUAL_ENGINE.md`, 37 new unittest tests.
 
 ## Evidence
 
-- New tests: 35 ran, 0 failures
+- New tests: 37 ran, 0 failures
   (`test_dual_engine_manifest`, `test_wan22_adapter`,
   `test_dual_bucket_dryrun`, `test_review_reroll`).
-- Full suite: `python tests/run_ci_tests.py` → ran=1454
-  failures=0 errors=0 skipped_asset_gated=2 (baseline 1419 + 35).
+- Full suite: `python tests/run_ci_tests.py` → ran=1456
+  failures=0 errors=0 skipped_asset_gated=2 (baseline 1419 + 37).
 - Dry-run sample: Bucket1 → CLEAN_BOUNDARY → Bucket2 with
   `FALLBACK wan-interp-p2` → `BONUS_POOL open` → 5 simulated DONE,
   estimated 17.50 CU / 5700 s; re-run skips all 5 via ledger.
@@ -64,8 +67,9 @@
 - Single-acquisition bucket execution, clean-boundary VRAM/NVMe
   purge, and per-unit Drive sync are designed/planned only — never
   observed on a GPU.
-- Session wall clock remains capped at 14400 s; any 10 h variant
-  needs its own PR (all mirrors) + live verification.
+- Session wall clock: runner accepts up to 12 h with a WARNING
+  (default 4 h), but the H3 controller-side 14400 s ceiling and its
+  mirrors are unchanged and a longer live session is NOT_VERIFIED.
 - v0.4.3 itself is still `V043_LIVE_E2E_NOT_YET_RUN`.
 
 ## Prerequisites for the next step ("Prompt 2")

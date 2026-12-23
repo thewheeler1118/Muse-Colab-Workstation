@@ -31,8 +31,8 @@ Colab GPUs from a Drive-hosted model depot.
 - **Budget (task `h3-ab-20261111`)**: baseline 162.77 CU, max observed
   spent 18.58 CU (2026-11-12T09:49 UTC). Per-task independent 30 CU —
   never cumulative (see `docs/decisions/ADR-001.md`).
-- **Tests in this repo**: 1454 total (1454 via the CI entry point).
-  **1454 pass, 0 failures** (`python tests/run_ci_tests.py`); the
+- **Tests in this repo**: 1456 total (1456 via the CI entry point).
+  **1456 pass, 0 failures** (`python tests/run_ci_tests.py`); the
   plain discovery shows the same 2 asset-gated poster errors below —
   expected, not a regression.
 - **v0.5.0-dev (2026-12-23, Issue #34, unreleased)**: dual-engine
@@ -43,7 +43,9 @@ Colab GPUs from a Drive-hosted model depot.
   and `BRAIN_HANDOFF.md`). The Wan2.2 Drive depot was probed
   zero-CU and holds only a `CACHE_INITIALIZED` manifest — zero
   weight files — so Wan load/generate fail closed and live
-  dual-engine execution is `NOT_VERIFIED`. No tag, no Release,
+  dual-engine execution is `NOT_VERIFIED`. Session wall clock
+  defaults to 4 h, per-task up to 12 h with a WARNING above 4 h
+  (long live session NOT_VERIFIED). No tag, no Release,
   production untouched, 0 CU spent.
 - **v0.4.3 (2026-12-14)**: multi-script cross-restart same-session
   continuation — inference-timeout double-deduction fix (per-spec

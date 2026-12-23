@@ -69,7 +69,11 @@ python -m dual_bucket_runner --dry-run \
 Safety valves, checked before every unit: `--batch-cu-cap`,
 `--min-balance-floor-cu` (with `--starting-balance-cu`),
 `--hard-deadline-iso`, `--session-wallclock-hours`. The wall clock
-defaults to 4.0 h; anything above is refused (see differences below).
+defaults to 4.0 h and may be specified per task up to 12.0 h; above
+4.0 h a `WARNING` is printed (original 14400 s ceiling, long live
+session NOT_VERIFIED, backstopped jointly by `--batch-cu-cap`, the
+balance floor `--min-balance-floor-cu`, `--hard-deadline-iso` and
+per-unit Drive checkpoints). Values <= 0 or > 12.0 h are refused.
 Non-dry-run invocation fails closed with exit code 2.
 
 ## Wan2.2 depot probe (2026-12-23, zero CU, sanitised)
@@ -121,12 +125,16 @@ the independent-workspace route on 2026-12-23; differences:
    no package refactor in a drive-by commit.
 3. **No real Drive IDs in git.** The Wan folder ID is an
    `EXAMPLE_*` placeholder in committed files (v0.3.2 R4).
-4. **Wall clock capped at 4 h, not 10 h.** 14400 s
-   (`h3_budget.MAX_SESSION_SECONDS`) is the safety ceiling mirrored
-   in `config/budget_policy.yaml`, `jobs/minimax_h3_ab/job.yaml`,
-   and `adapters/muse/adapter.py`. Raising it needs its own PR
-   changing every mirror plus live session-lifetime verification;
-   `--session-wallclock-hours > 4.0` is refused with that reason.
+4. **Wall clock: default 4 h, per-task up to 12 h with WARNING**
+   (user decision 2026-12-23, updating this PR). 14400 s
+   (`h3_budget.MAX_SESSION_SECONDS`) remains the H3 controller-side
+   safety ceiling mirrored in `config/budget_policy.yaml`,
+   `jobs/minimax_h3_ab/job.yaml`, and `adapters/muse/adapter.py`;
+   this parameter does not change it. `--session-wallclock-hours`
+   accepts 0 < hours <= 12.0; above 4.0 h it prints a WARNING that a
+   longer live session is NOT_VERIFIED and must be backstopped
+   jointly by `--batch-cu-cap`, `--min-balance-floor-cu`,
+   `--hard-deadline-iso` and per-unit Drive checkpoints.
 5. **No tag, no Release, no merge.** Flow is Issue → branch → PR →
    review → merge. A `v0.5.0` tag on an unmerged branch would claim
    a release that does not exist. No `VERSION` file either (the repo
@@ -158,8 +166,9 @@ None of these are satisfied yet:
    (residual VRAM < 500 MB claim must be observed, not asserted),
    per-unit Drive sync + ledger wired into the existing budget /
    lease / watchdog gates.
-5. Session wall-clock decision: keep 14400 s rolling sessions, or a
-   dedicated PR + live proof for a longer ceiling.
+5. Live proof for any session longer than 14400 s: the runner now
+   accepts up to 12 h with a WARNING (see difference 4), but actual
+   Colab session lifetime beyond 4 h is NOT_VERIFIED.
 6. Explicit user authorisation for the live task: new task ID, CU
    budget, queue window and absolute deadline (per-task budget
    rules, ADR-001). Live E2E acceptance with a recorded run ID

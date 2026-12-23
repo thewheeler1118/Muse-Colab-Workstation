@@ -30,9 +30,13 @@ cut, production was not touched, no GPU session was created and
   remaining CU > 20 and remaining wall > 30 min), CU-cap /
   balance-floor / hard-deadline / wall-clock safety valves, and
   `RUN_LEDGER.jsonl` append+fsync idempotent resume. Session wall
-  clock above 4.0 h is refused: the 14400 s ceiling
-  (`h3_budget.MAX_SESSION_SECONDS` and its mirrors) is unchanged;
-  a longer session needs its own PR plus live verification.
+  clock defaults to 4.0 h and may be specified per task up to
+  12.0 h; above 4.0 h a WARNING is printed (original 14400 s
+  ceiling, long live session NOT_VERIFIED, backstopped jointly by
+  `--batch-cu-cap`, `--min-balance-floor-cu`, `--hard-deadline-iso`
+  and per-unit Drive checkpoints); <= 0 or > 12.0 h is refused.
+  The 14400 s ceiling (`h3_budget.MAX_SESSION_SECONDS` and its
+  mirrors) is unchanged.
 - `review_reroll.py`: contact-sheet frame plan (first/25/50/75/last),
   real ffmpeg extraction, `REVIEW_QUEUE.json` re-roll export with
   contract re-validation.
@@ -42,7 +46,7 @@ cut, production was not touched, no GPU session was created and
   `docs/ARCHITECTURE_V05_DUAL_ENGINE.md` (including differences
   from the original v0.5.0 task specification and the live-run
   prerequisite checklist).
-- Tests: 1419 -> 1454 (35 new), 0 failures
+- Tests: 1419 -> 1456 (37 new), 0 failures
   (`python tests/run_ci_tests.py`).
 - No default budget / safety-constant changes: 30 CU/task,
   25 CU/session, 0.75 CU cleanup reserve, 14400 s cap unchanged.

@@ -41,14 +41,14 @@
     },
     {
       "path": "BRAIN_HANDOFF.md",
-      "size_bytes": 4112,
-      "sha256": "e11615e2871b3f11287924a645900f1f90f1140b635699ca012af49d8f5b6f83",
+      "size_bytes": 4379,
+      "sha256": "54b77e4ec69df72553a01c1c073bbbd676b71c34fccc3fedb20f6f1c3410ea82",
       "role": "Supporting file"
     },
     {
       "path": "CHANGELOG.md",
-      "size_bytes": 90958,
-      "sha256": "076798a29183526a3b26ebebb67955757e7a958eb1ca991f6f920aa347d30ac2",
+      "size_bytes": 91189,
+      "sha256": "0996ec7e66880f9b809796dbc67eca23ce90786d27a266841254c714ff597bf5",
       "role": "Supporting file"
     },
     {
@@ -59,8 +59,8 @@
     },
     {
       "path": "README.md",
-      "size_bytes": 14775,
-      "sha256": "40a852a17019fc87b2a3c0240ce2bca075b77bc4e6da98ef2297b1052b9fa38f",
+      "size_bytes": 14894,
+      "sha256": "5a7691e4c8c52943a24e4ccb590df02369f55c8bc058c3dbed94e5316243e1fa",
       "role": "Supporting file"
     },
     {
@@ -173,8 +173,8 @@
     },
     {
       "path": "docs/ARCHITECTURE_V05_DUAL_ENGINE.md",
-      "size_bytes": 8404,
-      "sha256": "d4be185e720eaa94f7509ad198c9eab503205872f32a6bca54af74863bfd37ab",
+      "size_bytes": 8984,
+      "sha256": "1dea830eeb4ae959a0d63a6028104f72124d07a6538adcbf9a34d16604c4de34",
       "role": "Documentation / evidence"
     },
     {
@@ -635,8 +635,8 @@
     },
     {
       "path": "dual_bucket_runner.py",
-      "size_bytes": 15950,
-      "sha256": "d4aa5a62f211d22589850aba3f3245620871c2aed7e95014bdbab468878be089",
+      "size_bytes": 17050,
+      "sha256": "03c2307ca2966ca0d157c371bd52fdb0238e180440ca4b7f41328b989df3f192",
       "role": "Supporting file"
     },
     {
@@ -1217,8 +1217,8 @@
     },
     {
       "path": "tests/test_dual_bucket_dryrun.py",
-      "size_bytes": 5290,
-      "sha256": "b5c7fa4bde18e3fb2a717f5a3b466516ba2787ff2104a492a13e493f7b31e258",
+      "size_bytes": 6280,
+      "sha256": "22ed3665fa2c2720afd0ff020ca4c01487c62cbe2312461ee9bd94cdc8902431",
       "role": "Tests"
     },
     {

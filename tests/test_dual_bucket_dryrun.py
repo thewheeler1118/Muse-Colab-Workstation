@@ -90,15 +90,36 @@ class DualBucketDryRunTest(unittest.TestCase):
             self.assertEqual(result["simulated_done"], [])
             self.assertIn("hard deadline", result["stopped_reason"])
 
-    def test_wallclock_over_4h_refused(self):
+    def test_wallclock_default_4h_no_warning(self):
         self.assertEqual(check_wallclock_hours(None), 4.0)
         self.assertEqual(check_wallclock_hours(4.0), 4.0)
-        with self.assertRaises(ValueError) as ctx:
-            check_wallclock_hours(10.0)
-        self.assertIn("14400", str(ctx.exception))
+        self.assertIsNone(dual_bucket_runner.wallclock_warning(4.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, logs = self.run_sample(tmp)
+            self.assertNotIn("WARNING", "\n".join(logs))
+
+    def test_wallclock_10h_accepted_with_warning(self):
+        self.assertEqual(check_wallclock_hours(10.0), 10.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            result, logs = self.run_sample(
+                tmp, session_wallclock_hours=10.0)
+            self.assertEqual(len(result["simulated_done"]), 5)
+            text = "\n".join(logs)
+            self.assertIn("WARNING", text)
+            self.assertIn("14400", text)
+            self.assertIn("NOT_VERIFIED", text)
+            for valve in ("--batch-cu-cap", "--min-balance-floor-cu",
+                          "--hard-deadline-iso", "Drive checkpoint"):
+                self.assertIn(valve, text)
+
+    def test_wallclock_bounds(self):
+        self.assertEqual(check_wallclock_hours(12.0), 12.0)
+        for bad in (12.1, 0, 0.0, -1.0):
+            with self.assertRaises(ValueError):
+                check_wallclock_hours(bad)
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(ValueError):
-                self.run_sample(tmp, session_wallclock_hours=10.0)
+                self.run_sample(tmp, session_wallclock_hours=12.1)
 
     def test_wallclock_gate_stops_long_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
