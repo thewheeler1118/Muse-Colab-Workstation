@@ -128,8 +128,14 @@ class Wan22ProbeTest(unittest.TestCase):
         self.assertIn("t5_cpu", vram_strategy(24)["flags"])
         self.assertIn("model_cpu_offload", vram_strategy(40)["flags"])
         self.assertIn("vae_tiling", vram_strategy(40)["flags"])
-        self.assertTrue(vram_strategy(80)["full_speed"])
-        self.assertEqual(vram_strategy(96)["flags"], [])
+        self.assertFalse(vram_strategy(80)["full_speed"])
+        self.assertEqual(vram_strategy(80)["flags"],
+                         ["model_cpu_offload", "vae_tiling"])
+        self.assertFalse(vram_strategy(96)["full_speed"])
+        self.assertEqual(vram_strategy(96)["flags"],
+                         ["model_cpu_offload", "vae_tiling"])
+        self.assertTrue(vram_strategy(97)["full_speed"])
+        self.assertEqual(vram_strategy(128)["flags"], [])
         with self.assertRaises(ValueError):
             vram_strategy(0)
 

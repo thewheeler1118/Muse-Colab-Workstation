@@ -48,6 +48,14 @@ cut, production was not touched, no GPU session was created and
   prerequisite checklist).
 - Tests: 1419 -> 1456 (37 new), 0 failures
   (`python tests/run_ci_tests.py`).
+- Update 2026-12-25: Drive-side weights sync completed --
+  `Wan2.2-I2V-A14B-Diffusers@596658fd` + Morphic interpolation LoRA
+  51/51 dual-verified, manifest `READY`, 126.62 GB, probe ready /
+  dual_expert / LoRA DETECTED / mode `wan22_f2v`; live loading,
+  generation and LoRA compatibility remain `NOT_VERIFIED`.
+  `vram_strategy` corrected: <= 96 GB (A100 80 GB, G4 96 GB) now
+  enables `model_cpu_offload` + `vae_tiling` (`full_speed=False`);
+  only > 96 GB is full speed.
 - No default budget / safety-constant changes: 30 CU/task,
   25 CU/session, 0.75 CU cleanup reserve, 14400 s cap unchanged.
 

@@ -5,7 +5,7 @@
 
 ## State
 
-- Date (UTC): 2026-12-23
+- Date (UTC): 2026-12-25
 - Branch: `feat/v0.5.0-dual-engine`, baseline `cac4191` (v0.4.3)
 - Issue: #34; PR: opened from this branch, **not merged** — merge,
   tag, Release, and production sync all wait for the user's decision
@@ -53,17 +53,18 @@
 - Dry-run sample: Bucket1 → CLEAN_BOUNDARY → Bucket2 with
   `FALLBACK wan-interp-p2` → `BONUS_POOL open` → 5 simulated DONE,
   estimated 17.50 CU / 5700 s; re-run skips all 5 via ledger.
-- Wan2.2 depot probe (2026-12-23, zero CU, read-only): folder
-  `Wan2.2-I2V-A14B-Diffusers` (`EXAMPLE_WAN22_FOLDER_ID`) contains
-  only `model_cache_manifest.json`, status `CACHE_INITIALIZED`,
-  model `Wan-AI/Wan2.2-I2V-A14B-Diffusers`, pinned revision
-  `596658fd9ca6b7b71d5057529bbf319ecbc61d74`, 50 listed files,
-  **0 weight files, no interpolation LoRA** → depot NOT ready.
+- Wan2.2 depot: 2026-12-23 probe found manifest only
+  (`CACHE_INITIALIZED`, 0 weights, no LoRA). **2026-12-25 update:**
+  Drive-side `Wan2.2-I2V-A14B-Diffusers@596658fd` + Morphic LoRA
+  synced 51/51 dual-verified, manifest `READY`, 126.62 GB, probe
+  ready / dual_expert / LoRA DETECTED / mode `wan22_f2v`. Live
+  loading, generation, LoRA compatibility still `NOT_VERIFIED`.
 
 ## Known gaps / NOT_VERIFIED
 
-- Wan2.2 weights absent; no Wan workflow (ComfyUI/Diffusers) pinned
-  or verified; `wan22_f2v` interpolation unavailable.
+- Wan2.2 weights present in Drive depot (READY, see above); no Wan
+  workflow (ComfyUI/Diffusers) pinned or live-verified yet;
+  `wan22_f2v` LoRA loadability `NOT_VERIFIED`.
 - Single-acquisition bucket execution, clean-boundary VRAM/NVMe
   purge, and per-unit Drive sync are designed/planned only — never
   observed on a GPU.

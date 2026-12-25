@@ -1,15 +1,18 @@
 """Wan2.2 depot probe + offline adapter guards (v0.5.0-dev, Issue #34).
 
-Honest status: as of the 2026-12-23 zero-CU probe, the user's Wan2.2
+Honest status: the 2026-12-23 zero-CU probe found the user's Wan2.2
 Drive folder (``Wan2.2-I2V-A14B-Diffusers``; real folder ID is resolved
 from gitignored local config at live-run time, placeholder
-``EXAMPLE_WAN22_FOLDER_ID`` in committed files) contains ONLY a
-``model_cache_manifest.json`` with status ``CACHE_INITIALIZED`` --
-model ``Wan-AI/Wan2.2-I2V-A14B-Diffusers``, pinned revision
-``596658fd9ca6b7b71d5057529bbf319ecbc61d74``, 50 listed files
-(scheduler / text_encoder / tokenizer / transformer / transformer_2 /
-vae; both transformer experts list 12 shards) and ZERO actual weight
-files. No morphic interpolation LoRA was present.
+``EXAMPLE_WAN22_FOLDER_ID`` in committed files) holding only a
+``model_cache_manifest.json`` (``CACHE_INITIALIZED``) and zero weights.
+That changed on 2026-12-25: the pinned Diffusers weights
+(``Wan-AI/Wan2.2-I2V-A14B-Diffusers@596658fd``) plus the Morphic
+interpolation LoRA finished syncing to Drive -- 51/51 files dual
+verified (SHA-256 vs Hugging Face, MD5 vs Drive server), manifest
+status ``READY``, 126.62 GB total, probe ``ready=True``,
+``dual_expert=True``, LoRA DETECTED, mode ``wan22_f2v``. Live loading,
+generation, and LoRA compatibility in a Diffusers pipeline remain
+``NOT_VERIFIED`` until a GPU smoke test.
 
 Therefore this module implements only what can be verified offline:
 depot probing against real filesystem evidence, unit validation, VRAM
@@ -196,10 +199,12 @@ def vram_strategy(total_memory_gb) -> dict:
     elif total_memory_gb <= 40:
         tier, flags = "le_40gb", ["t5_cpu", "model_cpu_offload",
                                   "vae_tiling"]
-    elif total_memory_gb < 80:
-        tier, flags = "lt_80gb", ["model_cpu_offload", "vae_tiling"]
+    elif total_memory_gb <= 96:
+        # Dual 14B MoE experts + T5-XXL fully resident is ~80-90+ GB,
+        # so A100 80 GB and G4 96 GB still need offload + tiling.
+        tier, flags = "le_96gb", ["model_cpu_offload", "vae_tiling"]
     else:
-        tier, flags = "ge_80gb", []
+        tier, flags = "gt_96gb", []
     return {"tier": tier, "total_memory_gb": total_memory_gb,
             "flags": flags, "full_speed": not flags}
 

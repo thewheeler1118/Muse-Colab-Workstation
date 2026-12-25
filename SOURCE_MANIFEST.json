@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-12-23",
+  "generated_utc": "2026-12-25",
   "source": "~/workspace/Muse_Colab_H3_Drive_v3/ (production baseline; verbatim copies SHA-256-verified at migration)",
   "note": "Every file in this repo except SOURCE_MANIFEST.json itself. Regenerate after any change; verify with scripts/verify_manifest.py. Excluded by policy and therefore absent: model weights, poster binary, MP4s, live ledgers/sessions/depot state, .venv, __pycache__.",
   "files": [
@@ -41,14 +41,14 @@
     },
     {
       "path": "BRAIN_HANDOFF.md",
-      "size_bytes": 4379,
-      "sha256": "54b77e4ec69df72553a01c1c073bbbd676b71c34fccc3fedb20f6f1c3410ea82",
+      "size_bytes": 4428,
+      "sha256": "3a5e9e183fea29ca270e07af6ee3342e48f5b6c07d5bee35dea16ffa85e0cdb4",
       "role": "Supporting file"
     },
     {
       "path": "CHANGELOG.md",
-      "size_bytes": 91189,
-      "sha256": "0996ec7e66880f9b809796dbc67eca23ce90786d27a266841254c714ff597bf5",
+      "size_bytes": 91666,
+      "sha256": "8bc4a66d43cfe20d6bc119db8657c5f376c2f28dd34d3f30dde512c1e5974f37",
       "role": "Supporting file"
     },
     {
@@ -173,8 +173,8 @@
     },
     {
       "path": "docs/ARCHITECTURE_V05_DUAL_ENGINE.md",
-      "size_bytes": 8984,
-      "sha256": "1dea830eeb4ae959a0d63a6028104f72124d07a6538adcbf9a34d16604c4de34",
+      "size_bytes": 9482,
+      "sha256": "177b23a26ed4ba464e2aa52321a8b9e787a8c434b01a16385ff4edae84a886f1",
       "role": "Documentation / evidence"
     },
     {
@@ -1565,8 +1565,8 @@
     },
     {
       "path": "tests/test_wan22_adapter.py",
-      "size_bytes": 6695,
-      "sha256": "a7b7a315120df7b6f4d7469e10d68348550adca8ff49c72b0aa39e87aac6a3c2",
+      "size_bytes": 7042,
+      "sha256": "6b30df27f030487bae033461fa42f20724027bb0ff47e846118cd761f21d6698",
       "role": "Tests"
     },
     {
@@ -1589,8 +1589,8 @@
     },
     {
       "path": "wan22_adapter.py",
-      "size_bytes": 12190,
-      "sha256": "7b5f2723613f2a2d073d189fc9bee3ee705396138de1f45cf78db4b821893f57",
+      "size_bytes": 12507,
+      "sha256": "f189f26bd5b85ab66ab99bc30b92a42a8a84b0356f056c851ba9115d8147a781",
       "role": "Supporting file"
     },
     {

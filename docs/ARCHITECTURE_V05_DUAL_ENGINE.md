@@ -101,9 +101,18 @@ Wan2.2 workflow has been live-verified in this workstation. A
 manifest alone is never treated as proof of a depot.
 
 VRAM strategy (`vram_strategy`, pure function): ≤24 GB and ≤40 GB →
-`t5_cpu` + `model_cpu_offload` + `vae_tiling`; <80 GB →
-`model_cpu_offload` + `vae_tiling`; ≥80 GB → full speed. These are
-planning suggestions, not measured results.
+`t5_cpu` + `model_cpu_offload` + `vae_tiling`; ≤96 GB (covers A100
+80 GB and G4 96 GB; dual 14B MoE experts + T5-XXL fully resident is
+~80–90+ GB) → `model_cpu_offload` + `vae_tiling`, `full_speed=False`;
+only >96 GB → full speed. These are planning suggestions, not
+measured results.
+
+Update 2026-12-25: the weights sync completed. Drive-side
+`Wan2.2-I2V-A14B-Diffusers@596658fd` plus the Morphic interpolation
+LoRA are 51/51 dual-verified (SHA-256 vs Hugging Face, MD5 vs Drive
+server), manifest `READY`, 126.62 GB; probe `ready=True`,
+`dual_expert=True`, LoRA DETECTED, mode `wan22_f2v`. Live loading,
+generation, and LoRA compatibility remain `NOT_VERIFIED`.
 
 Local staging/purge (`stage_weights_to_nvme`, `purge_staged`) are
 implemented for local filesystems with an allowed-root path gate and
