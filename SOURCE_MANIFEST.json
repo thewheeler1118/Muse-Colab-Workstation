@@ -1,5 +1,5 @@
 {
-  "generated_utc": "2026-12-14",
+  "generated_utc": "2026-12-25",
   "source": "~/workspace/Muse_Colab_H3_Drive_v3/ (production baseline; verbatim copies SHA-256-verified at migration)",
   "note": "Every file in this repo except SOURCE_MANIFEST.json itself. Regenerate after any change; verify with scripts/verify_manifest.py. Excluded by policy and therefore absent: model weights, poster binary, MP4s, live ledgers/sessions/depot state, .venv, __pycache__.",
   "files": [
@@ -40,9 +40,15 @@
       "role": "Supporting file"
     },
     {
+      "path": "BRAIN_HANDOFF.md",
+      "size_bytes": 4428,
+      "sha256": "3a5e9e183fea29ca270e07af6ee3342e48f5b6c07d5bee35dea16ffa85e0cdb4",
+      "role": "Supporting file"
+    },
+    {
       "path": "CHANGELOG.md",
-      "size_bytes": 88412,
-      "sha256": "d3eee57972d9ac8d1fdf034fc1ae2d5594ba1c1f36c982dcb9b616dfc751147c",
+      "size_bytes": 91666,
+      "sha256": "8bc4a66d43cfe20d6bc119db8657c5f376c2f28dd34d3f30dde512c1e5974f37",
       "role": "Supporting file"
     },
     {
@@ -53,8 +59,8 @@
     },
     {
       "path": "README.md",
-      "size_bytes": 14194,
-      "sha256": "588001b4a1ae713fc8b2b481c03b3899f4b23f29abf17bed552343f25f068d7d",
+      "size_bytes": 14894,
+      "sha256": "5a7691e4c8c52943a24e4ccb590df02369f55c8bc058c3dbed94e5316243e1fa",
       "role": "Supporting file"
     },
     {
@@ -164,6 +170,12 @@
       "size_bytes": 910,
       "sha256": "33848050d08b58121b2c65d413602380822b451f7e51e036d16dc54d4ec4a9c7",
       "role": "Configuration (mirrors code constants; asserted by tests)"
+    },
+    {
+      "path": "docs/ARCHITECTURE_V05_DUAL_ENGINE.md",
+      "size_bytes": 9482,
+      "sha256": "177b23a26ed4ba464e2aa52321a8b9e787a8c434b01a16385ff4edae84a886f1",
+      "role": "Documentation / evidence"
     },
     {
       "path": "docs/architecture.md",
@@ -467,8 +479,8 @@
     },
     {
       "path": "docs/module_inventory.md",
-      "size_bytes": 65269,
-      "sha256": "d273a306f1d524a1d695088cdf4ac9b72c97cc9ed686dab334b31bbda62eb600",
+      "size_bytes": 68174,
+      "sha256": "d72175043a93bc51aa7025d4440460213a7707247085a66a8e55e06914cb141f",
       "role": "Module inventory (this table's source of truth for hashes)"
     },
     {
@@ -622,6 +634,18 @@
       "role": "Resumable upload with 308/Range resume + empty-PUT 411 fallback"
     },
     {
+      "path": "dual_bucket_runner.py",
+      "size_bytes": 17050,
+      "sha256": "03c2307ca2966ca0d157c371bd52fdb0238e180440ca4b7f41328b989df3f192",
+      "role": "Supporting file"
+    },
+    {
+      "path": "dual_engine_manifest.py",
+      "size_bytes": 10160,
+      "sha256": "ac7e5baf99837cc1f74e0dfddea1c074d70f830d18fe56265ee9ae6327c54c74",
+      "role": "Supporting file"
+    },
+    {
       "path": "environment_manifest.json",
       "size_bytes": 1591,
       "sha256": "79ce5d8e7115608c94b0de846389009a780cbd716089c7301b60e46c00b88ed1",
@@ -709,6 +733,12 @@
       "path": "h3_drive_upload.py",
       "size_bytes": 25775,
       "sha256": "de3c527f01e4e01a18bcb7ffded5def1a7b910f17725994caa1ce9ecd12add05",
+      "role": "Supporting file"
+    },
+    {
+      "path": "h3_engine_adapter.py",
+      "size_bytes": 2742,
+      "sha256": "cfbb4cad0347f0ad44075862092a603ad080fb608ba1a1350624e60037c19c8e",
       "role": "Supporting file"
     },
     {
@@ -928,6 +958,24 @@
       "role": "Supporting file"
     },
     {
+      "path": "review_reroll.py",
+      "size_bytes": 7517,
+      "sha256": "bab10b43b1e5c4203877771f4238217acb9609a5f595ff8c5ec3a28b89dc2d2f",
+      "role": "Supporting file"
+    },
+    {
+      "path": "schemas/pipeline_manifest_v2.schema.json",
+      "size_bytes": 1884,
+      "sha256": "f880cf1773616bda3a74054d02bc719cab88cfb5e2b8f9fa9be1d77f8487de59",
+      "role": "Supporting file"
+    },
+    {
+      "path": "schemas/sample_v05_dual_manifest.json",
+      "size_bytes": 1903,
+      "sha256": "4a0bb8fcdad248ffd809295a52d298bb5234df480da3b1ab1e46828623c55353",
+      "role": "Supporting file"
+    },
+    {
       "path": "scripts/check_budget.sh",
       "size_bytes": 838,
       "sha256": "b9d8235b6d9250bc847650c6dfb69026ead7068f498a977c558c1f73061b4902",
@@ -1040,6 +1088,12 @@
       "size_bytes": 2009,
       "sha256": "35ed527219444cee909609d1066b28711e5979449801e149c7f7e49e337e2cc9",
       "role": "Operator wrapper / offline check"
+    },
+    {
+      "path": "templates/BRAIN_HANDOFF.template.md",
+      "size_bytes": 993,
+      "sha256": "68b096e9f3a35dba202fb91af31fe2e5898b989d8f1ebacee5b19a0bb036fc06",
+      "role": "Supporting file"
     },
     {
       "path": "tests/fixtures/pristine-colab-cli-0.7.5/README.md",
@@ -1162,6 +1216,18 @@
       "role": "Tests"
     },
     {
+      "path": "tests/test_dual_bucket_dryrun.py",
+      "size_bytes": 6280,
+      "sha256": "22ed3665fa2c2720afd0ff020ca4c01487c62cbe2312461ee9bd94cdc8902431",
+      "role": "Tests"
+    },
+    {
+      "path": "tests/test_dual_engine_manifest.py",
+      "size_bytes": 4730,
+      "sha256": "7ee53b0da0f50cce5476de87a1bf0e78a4cd38c66af06b772e6d760a1af98f66",
+      "role": "Tests"
+    },
+    {
       "path": "tests/test_durable_artifact_delivery.py",
       "size_bytes": 9126,
       "sha256": "969463adf76330af185d9110ef2c4040c62ae0684c4eab9ef7cac421ee4e5dbc",
@@ -1255,6 +1321,12 @@
       "path": "tests/test_remote_worker_v020.py",
       "size_bytes": 41603,
       "sha256": "816bb193cf4af7fc40cdb67d593c797c6cc94030c273a6bab893f69a7ca8e7eb",
+      "role": "Tests"
+    },
+    {
+      "path": "tests/test_review_reroll.py",
+      "size_bytes": 3813,
+      "sha256": "48ed13bb12a9dfd0b658a105b3d60b28737af2975d3b20786b83a5f04e4ffa36",
       "role": "Tests"
     },
     {
@@ -1492,6 +1564,12 @@
       "role": "Tests"
     },
     {
+      "path": "tests/test_wan22_adapter.py",
+      "size_bytes": 7042,
+      "sha256": "6b30df27f030487bae033461fa42f20724027bb0ff47e846118cd761f21d6698",
+      "role": "Tests"
+    },
+    {
       "path": "tests/test_watchdog_fail_closed.py",
       "size_bytes": 9455,
       "sha256": "afdac1778a0be42b8dcc63ab48d175350737813b23a9520e395ffae430642397",
@@ -1508,6 +1586,12 @@
       "size_bytes": 8461,
       "sha256": "1a11d6be3268b7a0c93265b3904cb0ebec3b02eca1dca48e90652e7a9277b746",
       "role": "Tests"
+    },
+    {
+      "path": "wan22_adapter.py",
+      "size_bytes": 12507,
+      "sha256": "f189f26bd5b85ab66ab99bc30b92a42a8a84b0356f056c851ba9115d8147a781",
+      "role": "Supporting file"
     },
     {
       "path": "workflow_api.json",

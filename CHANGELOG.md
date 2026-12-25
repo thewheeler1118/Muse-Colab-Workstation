@@ -1,5 +1,64 @@
 # CHANGELOG
 
+## Unreleased — v0.5.0-dev dual-engine offline contract (2026-12-23, Issue #34)
+
+Release status: `V050_DEV_OFFLINE_ONLY` — NOT a release. No tag was
+cut, production was not touched, no GPU session was created and
+0.00 CU was spent. Live dual-engine execution is `NOT_VERIFIED`.
+
+- `dual_engine_manifest.py`: `pipeline_manifest_v2` validator for
+  mixed `h3_ref2va` / `wan22_i2v` / `wan22_f2v` units (H3
+  `frames % 17 == 5`, 1-2 reference images, `<Picture N>`
+  consistency; Wan `frames % 4 == 1`, I2V exactly one first-frame
+  reference, F2V requires `end_image`), reusing `h3_task_spec`
+  numeric bounds.
+- `wan22_adapter.py`: Wan2.2 depot probe from filesystem evidence.
+  The 2026-12-23 zero-CU probe found the Drive folder
+  `Wan2.2-I2V-A14B-Diffusers` (`EXAMPLE_WAN22_FOLDER_ID`) contains
+  only `model_cache_manifest.json` (`CACHE_INITIALIZED`,
+  `Wan-AI/Wan2.2-I2V-A14B-Diffusers`, pinned revision
+  `596658fd9ca6b7b71d5057529bbf319ecbc61d74`, 50 listed files) and
+  zero weight files, no interpolation LoRA — depot not ready.
+  `load_model`/`generate_unit` fail closed
+  (`DepotNotReadyError` / `NotVerifiedError`); `vram_strategy`
+  tiers and path-safe local stage/purge are offline-tested.
+- `h3_engine_adapter.py`: H3 validation wrapper only; generation
+  remains solely in the v0.4.3 controller.
+- `dual_bucket_runner.py`: dry-run-only dual-bucket orchestrator
+  (Bucket 1 H3 -> Clean Boundary -> Bucket 2 Wan with labelled
+  `wan22_f2v` -> `wan22_i2v` fallback -> P3 Bonus Pool gated on
+  remaining CU > 20 and remaining wall > 30 min), CU-cap /
+  balance-floor / hard-deadline / wall-clock safety valves, and
+  `RUN_LEDGER.jsonl` append+fsync idempotent resume. Session wall
+  clock defaults to 4.0 h and may be specified per task up to
+  12.0 h; above 4.0 h a WARNING is printed (original 14400 s
+  ceiling, long live session NOT_VERIFIED, backstopped jointly by
+  `--batch-cu-cap`, `--min-balance-floor-cu`, `--hard-deadline-iso`
+  and per-unit Drive checkpoints); <= 0 or > 12.0 h is refused.
+  The 14400 s ceiling (`h3_budget.MAX_SESSION_SECONDS` and its
+  mirrors) is unchanged.
+- `review_reroll.py`: contact-sheet frame plan (first/25/50/75/last),
+  real ffmpeg extraction, `REVIEW_QUEUE.json` re-roll export with
+  contract re-validation.
+- `schemas/pipeline_manifest_v2.schema.json` +
+  `schemas/sample_v05_dual_manifest.json`,
+  `templates/BRAIN_HANDOFF.template.md`, `BRAIN_HANDOFF.md`,
+  `docs/ARCHITECTURE_V05_DUAL_ENGINE.md` (including differences
+  from the original v0.5.0 task specification and the live-run
+  prerequisite checklist).
+- Tests: 1419 -> 1456 (37 new), 0 failures
+  (`python tests/run_ci_tests.py`).
+- Update 2026-12-25: Drive-side weights sync completed --
+  `Wan2.2-I2V-A14B-Diffusers@596658fd` + Morphic interpolation LoRA
+  51/51 dual-verified, manifest `READY`, 126.62 GB, probe ready /
+  dual_expert / LoRA DETECTED / mode `wan22_f2v`; live loading,
+  generation and LoRA compatibility remain `NOT_VERIFIED`.
+  `vram_strategy` corrected: <= 96 GB (A100 80 GB, G4 96 GB) now
+  enables `model_cpu_offload` + `vae_tiling` (`full_speed=False`);
+  only > 96 GB is full speed.
+- No default budget / safety-constant changes: 30 CU/task,
+  25 CU/session, 0.75 CU cleanup reserve, 14400 s cap unchanged.
+
 ## v0.4.3 — 2026-12-14 (TASK-RELEASE-V043, Issue #32)
 
 Release status: `V043_OFFLINE_VERIFIED` (1419 offline tests, 0
